@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,2,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,3,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -25,7 +25,9 @@ class MRSSettings(bpy.types.PropertyGroup):
     fixed: FloatProperty(default=0)
     preview: BoolProperty(default=True)
     recon_cell: FloatProperty(name='Cell size (scene units)',default=.5,min=.00001)
-    recon_depth: EnumProperty(name='Depth statistic',items=enum(['Median','Mean','Outer','Inner']),default='Median')
+    recon_depth: EnumProperty(name='Depth statistic',items=enum(['Median','Mean','Outer','Inner']),default='Outer')
+    recon_flip: BoolProperty(name='Reverse upper direction',default=False)
+    recon_holes: IntProperty(name='Max enclosed hole cells',default=100,min=0,max=100000)
     recon_smooth: IntProperty(name='Residual smoothing',default=0,min=0,max=20)
 
 class Surface:
@@ -189,6 +191,8 @@ class MRS_OT_reconstruct(bpy.types.Operator):
         try:
             sf=Surface(rp[ix],rn,origin,'Quadratic')
             if np.linalg.norm(sf.n)<.5: raise ValueError('Inconsistent reference normals')
+            if s.recon_flip:
+                sf=Surface(rp[ix],-rn,origin,'Quadratic')
             q=(p-origin)@sf.b.T
             base=sf.height(q[:,:2]/sf.scale)*sf.scale
             residual=q[:,2]-base
@@ -198,6 +202,30 @@ class MRS_OT_reconstruct(bpy.types.Operator):
             if len(buckets)>200000: raise ValueError('Too many cells; increase cell size')
             reducer={'Median':np.median,'Mean':np.mean,'Outer':np.max,'Inner':np.min}[s.recon_depth]
             heights={k:float(reducer(v)) for k,v in buckets.items()}
+            # Find enclosed empty components; never extrapolate outside the occupied footprint.
+            if s.recon_holes and heights:
+                from collections import deque
+                xs,ys=zip(*heights); x0,x1=min(xs)-1,max(xs)+1; y0,y1=min(ys)-1,max(ys)+1
+                if (x1-x0+1)*(y1-y0+1)>1000000: raise ValueError('Grid too large; increase cell size')
+                empty={(x,y) for x in range(x0,x1+1) for y in range(y0,y1+1) if (x,y) not in heights}
+                steps=((1,0),(-1,0),(0,1),(0,-1))
+                while empty:
+                    start=empty.pop(); component=[start]; queue=deque([start]); border=set(); exterior=False
+                    while queue:
+                        x,y=queue.popleft()
+                        if x in (x0,x1) or y in (y0,y1): exterior=True
+                        for dx,dy in steps:
+                            k=(x+dx,y+dy)
+                            if k in empty: empty.remove(k); queue.append(k); component.append(k)
+                            elif k in heights: border.add(k)
+                    if exterior or len(component)>s.recon_holes or not border: continue
+                    known=heights; initial=float(np.mean([heights[k] for k in border]))
+                    values={k:initial for k in component}
+                    for _ in range(200):
+                        new={k:float(np.mean([values.get((k[0]+dx,k[1]+dy),known.get((k[0]+dx,k[1]+dy),values[k])) for dx,dy in steps])) for k in component}
+                        delta=max(abs(new[k]-values[k]) for k in component); values=new
+                        if delta<cell*1e-5: break
+                    heights.update(values)
             for _ in range(s.recon_smooth):
                 heights={k:.5*z+.5*np.mean([heights.get((k[0]+dx,k[1]+dy),z) for dx,dy in ((1,0),(-1,0),(0,1),(0,-1))]) for k,z in heights.items()}
             keys=sorted(heights); index={k:i for i,k in enumerate(keys)}
@@ -214,7 +242,7 @@ class MRS_OT_reconstruct(bpy.types.Operator):
             mesh=bpy.data.meshes.new('MRS reconstructed surface')
             mesh.from_pydata(verts[used].tolist(),[],[tuple(remap[i] for i in f) for f in faces]); mesh.update()
             out=bpy.data.objects.new(ob.name+' - surface preview',mesh); c.collection.objects.link(out)
-            out['mrs_source']=ob.name; out['mrs_reference']=ref.name; out['mrs_cell']=cell; out['mrs_depth']=s.recon_depth; out['mrs_smooth']=s.recon_smooth
+            out['mrs_source']=ob.name; out['mrs_reference']=ref.name; out['mrs_cell']=cell; out['mrs_depth']=s.recon_depth; out['mrs_smooth']=s.recon_smooth; out['mrs_flip']=s.recon_flip; out['mrs_holes']=s.recon_holes
             self.report({'INFO'},f'Created separate preview: {len(faces)} triangles')
             return {'FINISHED'}
         except Exception as ex:
@@ -224,7 +252,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_smooth']}; data.update(version='0.2.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.3.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
