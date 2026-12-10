@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,1,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,2,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -24,6 +24,9 @@ class MRSSettings(bpy.types.PropertyGroup):
     follow: FloatProperty(default=1,min=0,max=1)
     fixed: FloatProperty(default=0)
     preview: BoolProperty(default=True)
+    recon_cell: FloatProperty(name='Cell size (scene units)',default=.5,min=.00001)
+    recon_depth: EnumProperty(name='Depth statistic',items=enum(['Median','Mean','Outer','Inner']),default='Median')
+    recon_smooth: IntProperty(name='Residual smoothing',default=0,min=0,max=20)
 
 class Surface:
     def __init__(self,points,normals,origin,method):
@@ -160,11 +163,68 @@ class MRS_OT_brush(bpy.types.Operator):
             return {'PASS_THROUGH'} if not self.drag and e.type in {'MIDDLEMOUSE','WHEELUPMOUSE','WHEELDOWNMOUSE','MOUSEMOVE'} else {'RUNNING_MODAL'}
         except Exception as ex:self.report({'ERROR'},str(ex)); return self.finish(c,True)
 
+
+class MRS_OT_reconstruct(bpy.types.Operator):
+    bl_idname='mrs.reconstruct'
+    bl_label='Build surface preview'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ob=c.object; s=c.scene.mrs; ref=s.reference
+        if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ref or ref==ob or ref.type!='MESH':
+            self.report({'ERROR'},'Select CT mesh in Object Mode and a separate reference'); return {'CANCELLED'}
+        ids=[v.index for v in ob.data.vertices if v.select]
+        if len(ids)<6:
+            self.report({'ERROR'},'Select at least six CT vertices in Edit Mode, then return to Object Mode'); return {'CANCELLED'}
+        p=np.array([tuple(ob.matrix_world@ob.data.vertices[i].co) for i in ids])
+        origin=p.mean(0); cell=s.recon_cell
+        rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices])
+        if len(rp)<6: return {'CANCELLED'}
+        tree=KDTree(len(rp))
+        for i,q in enumerate(rp): tree.insert(q,i)
+        tree.balance()
+        near=tree.find_n(Vector(origin),min(160,len(rp)))
+        ix=[i for _,i,_ in near]
+        nm=ref.matrix_world.to_3x3().inverted().transposed()
+        rn=np.array([tuple((nm@ref.data.vertices[i].normal).normalized()) for i in ix])
+        try:
+            sf=Surface(rp[ix],rn,origin,'Quadratic')
+            if np.linalg.norm(sf.n)<.5: raise ValueError('Inconsistent reference normals')
+            q=(p-origin)@sf.b.T
+            base=sf.height(q[:,:2]/sf.scale)*sf.scale
+            residual=q[:,2]-base
+            buckets={}
+            for xy,z in zip(q[:,:2],residual):
+                k=tuple(np.floor(xy/cell).astype(int)); buckets.setdefault(k,[]).append(float(z))
+            if len(buckets)>200000: raise ValueError('Too many cells; increase cell size')
+            reducer={'Median':np.median,'Mean':np.mean,'Outer':np.max,'Inner':np.min}[s.recon_depth]
+            heights={k:float(reducer(v)) for k,v in buckets.items()}
+            for _ in range(s.recon_smooth):
+                heights={k:.5*z+.5*np.mean([heights.get((k[0]+dx,k[1]+dy),z) for dx,dy in ((1,0),(-1,0),(0,1),(0,-1))]) for k,z in heights.items()}
+            keys=sorted(heights); index={k:i for i,k in enumerate(keys)}
+            xy=(np.array(keys,dtype=float)+.5)*cell
+            z=sf.height(xy/sf.scale)*sf.scale+np.array([heights[k] for k in keys])
+            verts=np.c_[xy,z]@sf.b+origin
+            faces=[]
+            for x,y in keys:
+                a=(x,y); b=(x+1,y); d=(x,y+1); e=(x+1,y+1)
+                for tri in ((a,b,e),(a,e,d)):
+                    if all(k in index for k in tri): faces.append(tuple(index[k] for k in tri))
+            if not faces: raise ValueError('No connected triangles; increase cell size or select a denser patch')
+            used=sorted(set(i for f in faces for i in f)); remap={i:j for j,i in enumerate(used)}
+            mesh=bpy.data.meshes.new('MRS reconstructed surface')
+            mesh.from_pydata(verts[used].tolist(),[],[tuple(remap[i] for i in f) for f in faces]); mesh.update()
+            out=bpy.data.objects.new(ob.name+' - surface preview',mesh); c.collection.objects.link(out)
+            out['mrs_source']=ob.name; out['mrs_reference']=ref.name; out['mrs_cell']=cell; out['mrs_depth']=s.recon_depth; out['mrs_smooth']=s.recon_smooth
+            self.report({'INFO'},f'Created separate preview: {len(faces)} triangles')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
 class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview']}; data.update(version='0.1.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_smooth']}; data.update(version='0.2.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -180,7 +240,11 @@ class MRS_PT_panel(bpy.types.Panel):
             if s.depth=='Fixed':l.prop(s,'fixed')
         if s.surface=='Poisson' or s.extend=='ARAP':l.label(text='Poisson / ARAP: reserved in v0.1',icon='INFO')
         l.label(text='Object Mode; Enter to commit');l.operator('mrs.brush');l.operator('mrs.export')
-classes=(MRSSettings,MRS_OT_brush,MRS_OT_export,MRS_PT_panel)
+        box=l.box(); box.label(text='Surface Reconstruction')
+        box.label(text='Select patch in Edit Mode first')
+        for k in ['recon_cell','recon_depth','recon_smooth']: box.prop(s,k)
+        box.operator('mrs.reconstruct')
+classes=(MRSSettings,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_export,MRS_PT_panel)
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
