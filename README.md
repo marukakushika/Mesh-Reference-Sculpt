@@ -1,1 +1,36 @@
-Mesh Reference Sculpt 
+# Mesh Reference Sculpt 0.1.0 — experimental
+Blender 4.2+ legacy add-on. No external dependencies beyond Blender's NumPy. This prototype uses Object Mode modal interaction, not native Sculpt Mode. Blender runtime testing has not been performed.
+
+## 使用方法
+1. Preferences > Add-ons > Install from Disk で ZIP を指定し有効化。
+2. CTを選択しObject Modeにする。Nキー > Reference Sculpt。
+3. Reference にZEISSを指定。参照半径はシーン座標単位（STLの単位を確認）。
+4. ブラシと計算方法を選択し Reference brush session を押す。
+5. 左ドラッグ。Smoothはドラッグ中に反復、Pushは縦ドラッグ量で参照面に近づく（Ctrlで逆）、Offsetは上下ドラッグで法線方向へ移動、Extendは開いた境界付近からドラッグ。
+6. Enterで確定、Escでセッション全体を取消。Undoはセッション単位の設計。設定変更は確定後。
+7. Export settings JSON は現在の設定を保存（ストローク履歴ではない）。
+
+## 計算原理
+局所参照点を最大160点採取し、平均法線を軸とする局所座標 (u,v,z) に変換。穴の自動検出は未実装。参照半径で周辺点を選ぶ。複数面が近い場合は誤った面を拾う可能性がある。
+- Plane: z=a+bu+cv を最小二乗で推定。
+- Quadratic: z=a+bu+cv+du²+euv+fv² を最小二乗で推定。
+- RBF: thin plate spline φ(r)=r² log(r), 正則化付き線形方程式。外挿に注意。
+- Poisson: 未実装。将来候補は法線から勾配場を構成し Δz=div(g) を境界条件付きで解く局所補間。選択時は明示的に停止。
+- 法線: 最近傍面、距離逆数加重平均、PCA（最小特異ベクトル）、曲面の偏微分 (-∂z/∂u,-∂z/∂v,1)。Offsetはストローク開始時の共通法線を使う。
+- Smooth: 残差 z_CT-z_ref の近傍平均との差を平滑化。Taubinは正負の反復の簡易版、Bilateralは残差差のガウス重み、Offset-preservingは重み付き平均変位をゼロに補正。
+- Push: 推定面への残差に比例する変位。強制吸着ではない。
+- Extend: 接平面方向のドラッグを距離重みで分散。Laplacianは変位の近傍緩和。Edge constraintsは元の辺長の0.5〜2倍に収まるまで変位を縮小。面反転・自己交差の完全防止は未実装。ARAPは未実装（局所回転と大域最小二乗を交互に解く方式を予定）。
+- 奥行き: 局所座標z方向の残差を頂点別・局所平均・境界逆距離補間・固定値から選択。厳密な最近傍法線距離ではない。減衰域では保持は近似。
+- 重み: w=(1-r/R)^2 × (1-mask)。範囲外の頂点、完全マスク頂点は変更しない。近接した裏面も範囲に入る可能性あり。
+
+## 制限・検証
+参照メッシュは読み取り専用。対象の頂点数、面数、接続は変更しない。形状キー・共有メッシュは拒否。モディファイア評価前の形状を使用。BVH/KDTreeをストロークごとに再構築し、全頂点を更新するため数百万頂点での速度は未検証。実測と推定は同一視しない。原本を複製して試すこと。
+
+## 参考文献（アルゴリズムの背景）
+- Taubin (1995), A Signal Processing Approach to Fair Surface Design.
+- Fleishman et al. (2003), Bilateral Mesh Denoising.
+- Sorkine & Alexa (2007), As-Rigid-As-Possible Surface Modeling (未実装候補).
+- Kazhdan et al. (2006), Poisson Surface Reconstruction (背景文献、局所補間とは異なる).
+
+## 変更履歴
+0.1.0: 4ブラシの試作、平面/二次/RBF、法線4方式、平滑化4方式、延伸3方式、奥行き4方式、ワイヤープレビュー、設定JSON。Poisson/ARAPは仕様を保持し未実装と明示。
