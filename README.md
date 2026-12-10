@@ -34,3 +34,10 @@ Blender 4.2+ legacy add-on. No external dependencies beyond Blender's NumPy. Thi
 
 ## 変更履歴
 0.1.0: 4ブラシの試作、平面/二次/RBF、法線4方式、平滑化4方式、延伸3方式、奥行き4方式、ワイヤープレビュー、設定JSON。Poisson/ARAPは仕様を保持し未実装と明示。
+
+## v0.2.0 — Surface Reconstruction (experimental)
+Select a local CT patch in Edit Mode, return to Object Mode, assign the ZEISS reference, and open Reference Sculpt > Surface Reconstruction. Set cell size in scene units, depth statistic (Median, Mean, Outer or Inner), and optional residual smoothing iterations. Click Build surface preview. A separate triangular mesh is created; inspect it and delete unwanted previews manually. Original meshes are unchanged. Existing brushes remain available.
+
+Algorithm: fit a local quadratic reference height h(u,v) using up to 160 nearby reference vertices. For each selected CT vertex calculate residual r=z-h(u,v). Bin projected coordinates into square cells of width d; aggregate residuals by median, mean, maximum or minimum. Outer/Inner mean positive/negative reference-normal direction, not guaranteed physical exterior/interior. Optional smoothing uses r_new=0.5*r+0.5*mean(four neighboring residuals), with missing neighbors replaced by the current value. Reconstruct cell centers at z=h+r and triangulate occupied neighboring cells. No automatic hole filling or stitching to the original mesh. Settings are exported in JSON; preview objects retain reconstruction settings as custom properties.
+
+Limitations: local single-valued height-field patches only; folds, opposing surfaces and sparse samples may produce incorrect or disconnected results. Vertex density biases statistics. Cell size controls detail and boundary approximation. No watertightness or measurement accuracy guarantee. Blender runtime and real CT validation pending. Poisson and ARAP remain reserved. No automatic replacement of the source patch.
