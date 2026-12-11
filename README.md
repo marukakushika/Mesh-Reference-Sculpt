@@ -3,8 +3,8 @@ Blender 4.2+ legacy add-on. No external dependencies beyond Blender's NumPy. Thi
 
 ## 使用方法
 1. Preferences > Add-ons > Install from Disk で ZIP を指定し有効化。
-2. CTを選択しObject Modeにする。Nキー > Reference Sculpt。
-3. Reference にZEISSを指定。参照半径はシーン座標単位（STLの単位を確認）。
+2. 作業メッシュを選択しObject Modeにする。Nキー > Reference Sculpt。
+3. Reference に参照メッシュを指定。参照半径はシーン座標単位（STLの単位を確認）。
 4. ブラシと計算方法を選択し Reference brush session を押す。
 5. 左ドラッグ。Smoothはドラッグ中に反復、Pushは縦ドラッグ量で参照面に近づく（Ctrlで逆）、Offsetは上下ドラッグで法線方向へ移動、Extendは開いた境界付近からドラッグ。
 6. Enterで確定、Escでセッション全体を取消。Undoはセッション単位の設計。設定変更は確定後。
@@ -17,7 +17,7 @@ Blender 4.2+ legacy add-on. No external dependencies beyond Blender's NumPy. Thi
 - RBF: thin plate spline φ(r)=r² log(r), 正則化付き線形方程式。外挿に注意。
 - Poisson: 未実装。将来候補は法線から勾配場を構成し Δz=div(g) を境界条件付きで解く局所補間。選択時は明示的に停止。
 - 法線: 最近傍面、距離逆数加重平均、PCA（最小特異ベクトル）、曲面の偏微分 (-∂z/∂u,-∂z/∂v,1)。Offsetはストローク開始時の共通法線を使う。
-- Smooth: 残差 z_CT-z_ref の近傍平均との差を平滑化。Taubinは正負の反復の簡易版、Bilateralは残差差のガウス重み、Offset-preservingは重み付き平均変位をゼロに補正。
+- Smooth: 残差 z_target-z_ref の近傍平均との差を平滑化。Taubinは正負の反復の簡易版、Bilateralは残差差のガウス重み、Offset-preservingは重み付き平均変位をゼロに補正。
 - Push: 推定面への残差に比例する変位。強制吸着ではない。
 - Extend: 接平面方向のドラッグを距離重みで分散。Laplacianは変位の近傍緩和。Edge constraintsは元の辺長の0.5〜2倍に収まるまで変位を縮小。面反転・自己交差の完全防止は未実装。ARAPは未実装（局所回転と大域最小二乗を交互に解く方式を予定）。
 - 奥行き: 局所座標z方向の残差を頂点別・局所平均・境界逆距離補間・固定値から選択。厳密な最近傍法線距離ではない。減衰域では保持は近似。
@@ -36,34 +36,34 @@ Blender 4.2+ legacy add-on. No external dependencies beyond Blender's NumPy. Thi
 0.1.0: 4ブラシの試作、平面/二次/RBF、法線4方式、平滑化4方式、延伸3方式、奥行き4方式、ワイヤープレビュー、設定JSON。Poisson/ARAPは仕様を保持し未実装と明示。
 
 ## v0.2.0 — Surface Reconstruction (experimental)
-Select a local CT patch in Edit Mode, return to Object Mode, assign the ZEISS reference, and open Reference Sculpt > Surface Reconstruction. Set cell size in scene units, depth statistic (Median, Mean, Outer or Inner), and optional residual smoothing iterations. Click Build surface preview. A separate triangular mesh is created; inspect it and delete unwanted previews manually. Original meshes are unchanged. Existing brushes remain available.
+Select a local target mesh patch in Edit Mode, return to Object Mode, assign the reference mesh reference, and open Reference Sculpt > Surface Reconstruction. Set cell size in scene units, depth statistic (Median, Mean, Outer or Inner), and optional residual smoothing iterations. Click Build surface preview. A separate triangular mesh is created; inspect it and delete unwanted previews manually. Original meshes are unchanged. Existing brushes remain available.
 
-Algorithm: fit a local quadratic reference height h(u,v) using up to 160 nearby reference vertices. For each selected CT vertex calculate residual r=z-h(u,v). Bin projected coordinates into square cells of width d; aggregate residuals by median, mean, maximum or minimum. Outer/Inner mean positive/negative reference-normal direction, not guaranteed physical exterior/interior. Optional smoothing uses r_new=0.5*r+0.5*mean(four neighboring residuals), with missing neighbors replaced by the current value. Reconstruct cell centers at z=h+r and triangulate occupied neighboring cells. No automatic hole filling or stitching to the original mesh. Settings are exported in JSON; preview objects retain reconstruction settings as custom properties.
+Algorithm: fit a local quadratic reference height h(u,v) using up to 160 nearby reference vertices. For each selected target mesh vertex calculate residual r=z-h(u,v). Bin projected coordinates into square cells of width d; aggregate residuals by median, mean, maximum or minimum. Outer/Inner mean positive/negative reference-normal direction, not guaranteed physical exterior/interior. Optional smoothing uses r_new=0.5*r+0.5*mean(four neighboring residuals), with missing neighbors replaced by the current value. Reconstruct cell centers at z=h+r and triangulate occupied neighboring cells. No automatic hole filling or stitching to the original mesh. Settings are exported in JSON; preview objects retain reconstruction settings as custom properties.
 
-Limitations: local single-valued height-field patches only; folds, opposing surfaces and sparse samples may produce incorrect or disconnected results. Vertex density biases statistics. Cell size controls detail and boundary approximation. No watertightness or measurement accuracy guarantee. Blender runtime and real CT validation pending. Poisson and ARAP remain reserved. No automatic replacement of the source patch.
+Limitations: local single-valued height-field patches only; folds, opposing surfaces and sparse samples may produce incorrect or disconnected results. Vertex density biases statistics. Cell size controls detail and boundary approximation. No watertightness or measurement accuracy guarantee. Blender runtime and real target mesh validation pending. Poisson and ARAP remain reserved. No automatic replacement of the source patch.
 
 
 ## v0.3.0 — Upper envelope and enclosed holes
-Outer is now the default. Reverse upper direction flips the fitted reference normal if it points toward the wrong side. Each occupied grid cell retains the maximum CT residual in Outer mode. This is a vertex-sampled upper envelope, not a ray-traced surface: exposed lower layers can still be picked through upper-layer holes. Max enclosed hole cells (default 100, zero disables) fills only bounded empty grid components up to the specified cell count. Four-neighbor flood fill identifies exterior-connected gaps and leaves them unchanged. Interior residuals are initialized to the mean boundary residual and iteratively updated by the four-neighbor mean (discrete harmonic interpolation, Jacobi, up to 200 iterations or change below cell size times 1e-5). The quadratic reference height is then added back. Interpolated areas are estimates, not measured CT data. Source objects remain unchanged; no automatic stitching. Grid cap: one million cells for hole detection. Runtime validation pending. This supersedes the v0.2.0 statement that holes are never filled.
+Outer is now the default. Reverse upper direction flips the fitted reference normal if it points toward the wrong side. Each occupied grid cell retains the maximum target mesh residual in Outer mode. This is a vertex-sampled upper envelope, not a ray-traced surface: exposed lower layers can still be picked through upper-layer holes. Max enclosed hole cells (default 100, zero disables) fills only bounded empty grid components up to the specified cell count. Four-neighbor flood fill identifies exterior-connected gaps and leaves them unchanged. Interior residuals are initialized to the mean boundary residual and iteratively updated by the four-neighbor mean (discrete harmonic interpolation, Jacobi, up to 200 iterations or change below cell size times 1e-5). The quadratic reference height is then added back. Interpolated areas are estimates, not measured target mesh data. Source objects remain unchanged; no automatic stitching. Grid cap: one million cells for hole detection. Runtime validation pending. This supersedes the v0.2.0 statement that holes are never filled.
 
 
 ## v0.3.1 — In-session undo / redo
 Ctrl+Z undoes the last completed brush stroke; during a drag it cancels the current stroke instead. Ctrl+Shift+Z redoes an undone stroke. New strokes clear redo history. History stores affected vertex indices and before/after coordinates, up to 50 strokes or approximately 128 MiB, retaining at least the newest stroke. Enter commits the session; Esc restores the original session geometry. Reconstruction remains a separate Blender undoable operator. Blender runtime validation pending.
 
 
-## v0.4.0 — ZEISS Hole Projection
+## v0.4.0 — Reference Mesh Hole Projection
 
-1. Set ZEISS as Reference. In ZEISS Edit Mode select exactly one complete closed boundary edge loop; return to Object Mode.
-2. Select CT as active object. Orient the viewport to face the hole from the desired outer side (orthographic recommended).
-3. Reference Sculpt > ZEISS Hole Projection > Project ZEISS hole to CT.
-4. The operator replaces the CT sculpt mask and vertex selection. In Sculpt Mode the mask marks the selected region (invert if you want to sculpt inside it); in Edit Mode use vertex selection. Ctrl+Z undoes the operation.
+1. Set reference mesh as Reference. In reference mesh Edit Mode select exactly one complete closed boundary edge loop; return to Object Mode.
+2. Select target mesh as active object. Orient the viewport to face the hole from the desired outer side (orthographic recommended).
+3. Reference Sculpt > Reference Mesh Hole Projection > Project reference mesh hole to target mesh.
+4. The operator replaces the target mesh sculpt mask and vertex selection. In Sculpt Mode the mask marks the selected region (invert if you want to sculpt inside it); in Edit Mode use vertex selection. Ctrl+Z undoes the operation.
 
-The boundary is projected into the current viewport. Each CT vertex inside the projected polygon is tested against the first CT BVH ray intersection. Hidden layers are excluded. No geometry is changed. One loop at a time; coarse meshes may leave gaps at the outline; no clipping or topology subdivision. Runtime in Blender not yet verified. Existing reconstruction flip and hole controls are also exposed in the panel.
+The boundary is projected into the current viewport. Each target mesh vertex inside the projected polygon is tested against the first target mesh BVH ray intersection. Hidden layers are excluded. No geometry is changed. One loop at a time; coarse meshes may leave gaps at the outline; no clipping or topology subdivision. Runtime in Blender not yet verified. Existing reconstruction flip and hole controls are also exposed in the panel.
 
 
 ## v0.4.1 — Projection margin
 
-Set Projection margin (px) before projecting: positive expands, negative erodes, zero uses the original outline. Distance is measured to the projected polygon edges in viewport pixels; zoom affects physical width. First-hit CT visibility filtering remains active. Re-run to replace the previous mask; Ctrl+Z restores it. Runtime not yet tested in Blender.
+Set Projection margin (px) before projecting: positive expands, negative erodes, zero uses the original outline. Distance is measured to the projected polygon edges in viewport pixels; zoom affects physical width. First-hit target mesh visibility filtering remains active. Re-run to replace the previous mask; Ctrl+Z restores it. Runtime not yet tested in Blender.
 
 
 ## v0.4.2 — 日本語 / English
@@ -75,21 +75,21 @@ Switch the panel language at the top. Japanese is the default. Existing settings
 
 ## v0.4.3 — 穴の一括投影 / Automatic boundary projection
 
-ZEISSを参照に指定し、CTをスカルプトモードにして投影ボタンを押します。閉じた境界ループを自動検出し、現在の視点からCTの最前面へ一括投影します。編集モードでの境界選択は不要です。内部的に一時的にオブジェクトモードに切り替えてマスクを書き込み、スカルプトモードへ戻ります。外周や裏側のZEISS境界も閉ループなら候補になります。非閉鎖・分岐境界は除外します。実機未検証。
+参照メッシュを参照に指定し、作業メッシュをスカルプトモードにして投影ボタンを押します。閉じた境界ループを自動検出し、現在の視点から作業メッシュの最前面へ一括投影します。編集モードでの境界選択は不要です。内部的に一時的にオブジェクトモードに切り替えてマスクを書き込み、スカルプトモードへ戻ります。外周や裏側の参照メッシュ境界も閉ループなら候補になります。非閉鎖・分岐境界は除外します。実機未検証。
 
-Set ZEISS reference, enter CT Sculpt Mode and project. All closed reference boundary loops in view are candidates; no manual edge selection. Temporarily switches to Object Mode to write the mask, then returns to Sculpt Mode. Outer rims and rear reference loops may also be included. Runtime untested.
+Set reference mesh reference, enter target mesh Sculpt Mode and project. All closed reference boundary loops in view are candidates; no manual edge selection. Temporarily switches to Object Mode to write the mask, then returns to Sculpt Mode. Outer rims and rear reference loops may also be included. Runtime untested.
 
 
 ## v0.4.4 — 非多様体選択から投影 / Selected boundaries
 
-v0.4.3の自動全境界検出を廃止。ZEISSの編集モードで選択解除後、Blender標準の非多様体選択（境界）を使用し、オブジェクトモードへ戻る。CTを選択してスカルプトモードに入り、投影する。選択済みの閉じた境界のみ対象。複数ループ対応。非境界の非多様体エッジや開いた・分岐した輪郭は対象外。実機未検証。
+v0.4.3の自動全境界検出を廃止。参照メッシュの編集モードで選択解除後、Blender標準の非多様体選択（境界）を使用し、オブジェクトモードへ戻る。作業メッシュを選択してスカルプトモードに入り、投影する。選択済みの閉じた境界のみ対象。複数ループ対応。非境界の非多様体エッジや開いた・分岐した輪郭は対象外。実機未検証。
 
-Select non-manifold boundary edges using Blender's native Edit Mode selection on ZEISS, return to Object Mode, then select CT and enter Sculpt Mode. Project only selected closed boundary loops, including multiple loops. Automatic selection from v0.4.3 is superseded. Runtime untested.
+Select non-manifold boundary edges using Blender's native Edit Mode selection on reference mesh, return to Object Mode, then select target mesh and enter Sculpt Mode. Project only selected closed boundary loops, including multiple loops. Automatic selection from v0.4.3 is superseded. Runtime untested.
 
 
 ## v0.4.5 — 浮遊ゴミ除去 / Floating debris removal
 
-CTを選択し、同じパネルの浮遊ゴミ除去を使用。最大面数と任意の最大面積（ワールド単位の二乗、0は無効）を指定するか、最大メッシュのみ残す。削除候補をマスク表示して確認後、削除を押す。最大連結成分は面数優先で保護。プレビューは既存マスクを置換する。頂点で接続された成分を判定するため、本体につながった突起は対象外。参照メッシュは変更しない。Undo登録あり。スカルプト時は一時的にオブジェクトモードへ移行。Dyntopo非対応。実機未検証。
+作業メッシュを選択し、同じパネルの浮遊ゴミ除去を使用。最大面数と任意の最大面積（ワールド単位の二乗、0は無効）を指定するか、最大メッシュのみ残す。削除候補をマスク表示して確認後、削除を押す。最大連結成分は面数優先で保護。プレビューは既存マスクを置換する。頂点で接続された成分を判定するため、本体につながった突起は対象外。参照メッシュは変更しない。Undo登録あり。スカルプト時は一時的にオブジェクトモードへ移行。Dyntopo非対応。実機未検証。
 
 Preview disconnected components as a sculpt mask before deleting. Largest component by face count is preserved. Optional world-area threshold is combined with face count. Preview replaces existing mask. Connected protrusions are excluded. Dyntopo unsupported; runtime untested.
 
