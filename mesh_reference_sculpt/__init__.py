@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -501,6 +501,34 @@ class MRS_OT_project_hole(bpy.types.Operator):
             if locals().get('was_sculpt',False) and ct.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
 
+class MRS_OT_clear_mask(bpy.types.Operator):
+    bl_idname='mrs.clear_mask'
+    bl_label='Clear all masks / マスク全解除'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ob=c.scene.mrs.projection_target
+        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'}:
+            self.report({'ERROR'},'投影先メッシュを指定してください'); return {'CANCELLED'}
+        if ob.data.users>1:
+            self.report({'ERROR'},'共有メッシュを単一ユーザー化してください'); return {'CANCELLED'}
+        try:
+            if ob.mode=='SCULPT':
+                if c.object!=ob: raise ValueError('投影先をアクティブにしてください')
+                result=bpy.ops.sculpt.mask_flood_fill(mode='VALUE',value=0.0)
+                if 'FINISHED' not in result: return {'CANCELLED'}
+            else:
+                mask=ob.data.attributes.get('.sculpt_mask')
+                if mask:
+                    if mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('Invalid mask attribute')
+                    mask.data.foreach_set('value',np.zeros(len(ob.data.vertices),dtype=np.float32))
+                    ob.data.update(); ob.update_tag()
+            if '_mrs_debris_preview' in ob: del ob['_mrs_debris_preview']
+            if c.area: c.area.tag_redraw()
+            self.report({'INFO'},'マスク全解除 / Mask cleared')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
     bl_label='Extract masked mesh / マスク範囲を別メッシュに抽出'
@@ -782,7 +810,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.2',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -846,6 +874,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
             box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
             box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
+            box.operator('mrs.clear_mask',text=tr('Clear all masks','マスク全解除'))
             box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
@@ -900,7 +929,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
