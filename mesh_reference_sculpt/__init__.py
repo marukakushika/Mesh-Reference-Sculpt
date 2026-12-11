@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -79,7 +79,7 @@ class MRS_OT_brush(bpy.types.Operator):
         for f in ob.data.polygons:
             for k in f.edge_keys: counts[k]=counts.get(k,0)+1
         self.boundary=set(i for k,v in counts.items() if v==1 for i in k)
-        self.mask=np.zeros(len(self.p)); attr=ob.data.attributes.get('.sculpt_mask');
+        self.mask=np.zeros(len(self.p),dtype=np.float32); attr=ob.data.attributes.get('.sculpt_mask');
         if attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
         self.rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices]); nm=ref.matrix_world.to_3x3().inverted().transposed(); self.rn=np.array([tuple((nm@v.normal).normalized()) for v in ref.data.vertices]); self.rtree=KDTree(len(self.rp))
         for i,p in enumerate(self.rp): self.rtree.insert(p,i)
@@ -94,11 +94,13 @@ class MRS_OT_brush(bpy.types.Operator):
         xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y); return vu.region_2d_to_origin_3d(self.region,self.rv,xy),vu.region_2d_to_vector_3d(self.region,self.rv,xy)
     def begin(self,e):
         o,d=self.ray(e); hit,_,_,_=self.bvh.ray_cast(o,d)
-        if hit is None:return False
+        if hit is None: self.report({'WARNING'},'対象メッシュにブラシが当たっていません'); return False
         self.center=hit; self.mouse=(e.mouse_x,e.mouse_y); xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y); r=vu.region_2d_to_location_3d(self.region,self.rv,(xy[0]+self.s.radius,xy[1]),hit); self.radius=max((r-hit).length,1e-9); self.base=self.p.copy(); self.ids=np.array([i for _,i,_ in self.tree.find_range(hit,self.radius)],dtype=int)
-        if not len(self.ids):return False
+        if not len(self.ids): self.report({'WARNING'},'ブラシ範囲内に頂点がありません'); return False
         self.w=np.maximum(0,1-np.linalg.norm(self.base[self.ids]-np.array(hit),axis=1)/self.radius)**2*(1-np.clip(self.mask[self.ids],0,1)); near=self.rtree.find_range(hit,self.s.reach); near=sorted(near,key=lambda x:x[2]);
-        if len(near)<6: self.report({'WARNING'},'Too few reference vertices; increase reference radius'); return False
+        if len(near)<6: near=self.rtree.find_n(hit,min(32,len(self.rp)))
+        if len(near)<6: self.report({'WARNING'},'参照メッシュの頂点が不足しています'); return False
+        if not np.any(self.w>0): self.report({'WARNING'},'ブラシ範囲がマスクで保護されています。マスクを解除してください'); return False
         ix=[i for _,i,_ in near[::max(1,len(near)//160)][:160]]; pts=self.rp[ix]; ns=self.rn[ix]; self.surface=None
         if self.s.brush!='Offset' or self.s.normal=='Surface': self.surface=Surface(pts,ns,hit,self.s.surface)
         if self.s.normal=='Nearest': self.n=np.array(self.rbvh.find_nearest(hit)[1])
@@ -112,7 +114,7 @@ class MRS_OT_brush(bpy.types.Operator):
         if s.brush=='Offset': out=b+amount*w*self.n
         else:
             proj=surf.project(b); n=surf.normals(b); residual=np.sum((b-proj)*n,axis=1); depth=(b-proj)@surf.n
-            if s.brush=='Push': out=b-w*s.strength*min(1,abs(dy)/s.radius)*sign*residual[:,None]*n*s.follow
+            if s.brush=='Push': out=b-w*s.strength*min(1,float(np.hypot(dx,dy))/s.radius)*sign*residual[:,None]*n*s.follow
             elif s.brush=='Smooth':
                 # Smooth residual relative to guide; use full neighborhood including fixed vertices.
                 p=self.p.copy(); a=p[ids]; allids=np.unique(np.concatenate([ids]+[np.array(self.adj[i],dtype=int) for i in ids])); vals=(p[allids]-surf.project(p[allids]))@surf.n; lookup=dict(zip(allids,vals)); old=np.array([lookup[i] for i in ids]); avg=[]
@@ -793,7 +795,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.7.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.7.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
