@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,16,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,17,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1031,58 +1031,82 @@ class MRS_OT_hole_limit(bpy.types.Operator):
             tris=[tuple(t.vertices) for t in mesh.loop_triangles]
             if not tris: raise ValueError('作業メッシュに面がありません')
             tree=BVHTree.FromPolygons([Vector(p) for p in coords],tris,all_triangles=True)
-            result=np.zeros(n,dtype=bool); matched=0
+            import heapq
+            from collections import deque
+            adj=[[] for _ in range(n)]
+            for x,y in edges:
+                x=int(x); y=int(y); adj[x].append(y); adj[y].append(x)
+            def path(a,b,pa,pb):
+                if a==b: return [a]
+                queue=[(float(np.linalg.norm(coords[a]-coords[b])),0.,a)]
+                cost={a:0.}; prev={}
+                segment=pb-pa; length2=max(float(segment@segment),1e-20)
+                while queue:
+                    _,g,v=heapq.heappop(queue)
+                    if g!=cost.get(v): continue
+                    if v==b:
+                        out=[v]
+                        while v!=a: v=prev[v]; out.append(v)
+                        return out[::-1]
+                    for w in adj[v]:
+                        p=coords[w]; t=np.clip(float((p-pa)@segment)/length2,0,1)
+                        deviation=float(np.linalg.norm(p-pa-t*segment))
+                        if s.hole_limit_depth and deviation>s.hole_depth+s.hole_match: continue
+                        step=float(np.linalg.norm(p-coords[v]))
+                        ng=g+step*(1+deviation/max(s.hole_match,1e-9))
+                        if ng<cost.get(w,float('inf')):
+                            cost[w]=ng; prev[w]=v
+                            heapq.heappush(queue,(ng+float(np.linalg.norm(p-coords[b])),ng,w))
+                return None
+            result=np.zeros(n,dtype=bool); matched=0; failed=0
             for loop in loops:
                 rim=np.array([tuple(ref.matrix_world@ref.data.vertices[i].co) for i in loop])
-                center=rim.mean(axis=0)
-                _,sing,axes=np.linalg.svd(rim-center,full_matrices=False)
-                if len(sing)<3 or sing[1]<1e-10: continue
-                xy=(rim-center)@axes[:2].T
-                q=(coords-center)@axes[:2].T
-                z=(coords-center)@axes[2]
-                margin=s.hole_margin if s.hole_limit_margin else 0.0
-                lo=xy.min(axis=0)-margin; hi=xy.max(axis=0)+margin
-                if not s.hole_limit_margin:
-                    lo=np.array([-np.inf,-np.inf]); hi=-lo
-                ids=np.flatnonzero(np.all((q>=lo)&(q<=hi),axis=1))
-                if not len(ids): continue
-                p=q[ids]; inside=np.zeros(len(ids),dtype=bool); d2=np.full(len(ids),np.inf)
-                for j in range(len(xy)):
-                    a=xy[j]; b=xy[(j+1)%len(xy)]; ab=b-a
-                    if abs(ab[1])>1e-12:
-                        inside ^= ((a[1]>p[:,1])!=(b[1]>p[:,1])) & (p[:,0] < a[0]+(p[:,1]-a[1])*ab[0]/ab[1])
-                    t=np.clip(((p-a)@ab)/max(float(ab@ab),1e-20),0,1)
-                    d2=np.minimum(d2,np.sum((p-a-t[:,None]*ab)**2,axis=1))
-                # Inside uses the inverted mask; rim allowance restores overlap.
-                near=d2<=margin*margin if s.hole_limit_margin else np.ones(len(ids),dtype=bool)
-                ok=(inside & (original[ids]>=.5)) | near
-                if s.hole_limit_depth:
-                    rz=(rim-center)@axes[2]
-                    ok &= (z[ids]>=rz.min()-s.hole_depth)&(z[ids]<=rz.max()+s.hole_depth)
-                candidate=np.zeros(n,dtype=bool); candidate[ids[ok]]=True
-                seeds=[]
+                anchors=[]
                 for pt in rim:
                     hit,normal,index,dist=tree.find_nearest(Vector(pt),s.hole_match)
-                    if hit is not None:
-                        seeds.extend(i for i in tris[index] if candidate[i])
-                if not seeds: continue
-                # Keep the connected candidate component with most rim support.
-                e=edges[candidate[edges[:,0]]&candidate[edges[:,1]]]
-                adj={}
-                for x,y in e:
-                    adj.setdefault(int(x),[]).append(int(y)); adj.setdefault(int(y),[]).append(int(x))
-                seen=set(); best=[]; score=-1
-                from collections import Counter
-                votes=Counter(seeds)
-                for seed in votes:
-                    if seed in seen: continue
-                    stack=[seed]; seen.add(seed); component=[]; support=0
-                    while stack:
-                        v=stack.pop(); component.append(v); support+=votes.get(v,0)
-                        for w in adj.get(v,()):
-                            if w not in seen: seen.add(w); stack.append(w)
-                    if support>score: best=component; score=support
-                result[best]=True; matched+=1
+                    if hit is None: continue
+                    v=min(tris[index],key=lambda k:float(np.linalg.norm(coords[k]-pt)))
+                    if not anchors or anchors[-1][0]!=v: anchors.append((v,pt))
+                if len(anchors)>1 and anchors[0][0]==anchors[-1][0]: anchors.pop()
+                if len(anchors)<3: failed+=1; continue
+                ring=[]; valid=True
+                for (a,pa),(b,pb) in zip(anchors,anchors[1:]+anchors[:1]):
+                    route=path(a,b,pa,pb)
+                    if route is None: valid=False; break
+                    ring.extend(route[:-1])
+                if not valid or len(set(ring))<3 or len(set(ring))!=len(ring):
+                    failed+=1; continue
+                barrier=set(ring)
+                result[ring]=True
+                # Flood each region adjacent to the closed surface path.
+                seen=set(barrier); regions=[]
+                for v in ring:
+                    for seed in adj[v]:
+                        if seed in seen: continue
+                        queue=deque([seed]); seen.add(seed); component=[]; votes=0
+                        while queue:
+                            w=queue.popleft(); component.append(w); votes+=int(original[w]>=.5)
+                            for u in adj[w]:
+                                if u not in seen: seen.add(u); queue.append(u)
+                        regions.append((component,votes))
+                # A non-separating path cannot safely define an interior.
+                if len(regions)<2:
+                    failed+=1; continue
+                # Prefer the side with higher inverted-mask density; size breaks ties.
+                interior,_=max(regions,key=lambda item:(item[1]/max(len(item[0]),1),-len(item[0])))
+                result[interior]=True
+                if s.hole_limit_margin and s.hole_margin>0:
+                    distances={v:0. for v in ring}; heap=[(0.,v) for v in ring]; heapq.heapify(heap)
+                    while heap:
+                        d,v=heapq.heappop(heap)
+                        if d!=distances[v]: continue
+                        result[v]=True
+                        for w in adj[v]:
+                            nd=d+float(np.linalg.norm(coords[w]-coords[v]))
+                            if nd<=s.hole_margin and nd<distances.get(w,float('inf')):
+                                distances[w]=nd; heapq.heappush(heap,(nd,w))
+                matched+=1
+            if failed: self.report({'WARNING'},f'輪郭または内外判定が不完全な境界: {failed}')
             if not result.any(): raise ValueError('対応面がありません。境界対応距離・余白・奥行きを調整してください')
             if not saved:
                 saved=mesh.attributes.new('mrs_hole_input','FLOAT','POINT'); saved.data.foreach_set('value',original)
