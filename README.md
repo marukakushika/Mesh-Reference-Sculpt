@@ -78,3 +78,10 @@ Switch the panel language at the top. Japanese is the default. Existing settings
 ZEISSを参照に指定し、CTをスカルプトモードにして投影ボタンを押します。閉じた境界ループを自動検出し、現在の視点からCTの最前面へ一括投影します。編集モードでの境界選択は不要です。内部的に一時的にオブジェクトモードに切り替えてマスクを書き込み、スカルプトモードへ戻ります。外周や裏側のZEISS境界も閉ループなら候補になります。非閉鎖・分岐境界は除外します。実機未検証。
 
 Set ZEISS reference, enter CT Sculpt Mode and project. All closed reference boundary loops in view are candidates; no manual edge selection. Temporarily switches to Object Mode to write the mask, then returns to Sculpt Mode. Outer rims and rear reference loops may also be included. Runtime untested.
+
+
+## v0.4.4 — 非多様体選択から投影 / Selected boundaries
+
+v0.4.3の自動全境界検出を廃止。ZEISSの編集モードで選択解除後、Blender標準の非多様体選択（境界）を使用し、オブジェクトモードへ戻る。CTを選択してスカルプトモードに入り、投影する。選択済みの閉じた境界のみ対象。複数ループ対応。非境界の非多様体エッジや開いた・分岐した輪郭は対象外。実機未検証。
+
+Select non-manifold boundary edges using Blender's native Edit Mode selection on ZEISS, return to Object Mode, then select CT and enter Sculpt Mode. Project only selected closed boundary loops, including multiple loops. Automatic selection from v0.4.3 is superseded. Runtime untested.
