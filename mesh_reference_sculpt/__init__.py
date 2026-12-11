@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -762,31 +762,34 @@ class MRS_OT_clear_mask(bpy.types.Operator):
     bl_idname='mrs.clear_mask'
     bl_label='Clear all masks / マスク全解除'
     bl_options={'REGISTER','UNDO'}
+    use_target: BoolProperty(default=False)
     def execute(self,c):
         if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        ob=c.scene.mrs.projection_target
+            self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
+        ob=c.scene.mrs.projection_target if self.use_target else c.object
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'}:
-            self.report({'ERROR'},'投影先メッシュを指定してください'); return {'CANCELLED'}
-        if ob.data.users>1:
-            self.report({'ERROR'},'共有メッシュを単一ユーザー化してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'解除するメッシュを選択してください'); return {'CANCELLED'}
+        if ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'共有メッシュまたはDyntopoは非対応です'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
         try:
-            if ob.mode=='SCULPT':
-                if c.object!=ob: raise ValueError('投影先をアクティブにしてください')
-                result=bpy.ops.sculpt.mask_flood_fill(mode='VALUE',value=0.0)
-                if 'FINISHED' not in result: return {'CANCELLED'}
-            else:
-                mask=ob.data.attributes.get('.sculpt_mask')
-                if mask:
-                    if mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('Invalid mask attribute')
-                    mask.data.foreach_set('value',np.zeros(len(ob.data.vertices),dtype=np.float32))
-                    ob.data.update(); ob.update_tag()
+            if sculpt:
+                if c.object!=ob: raise ValueError('対象をアクティブにしてください')
+                bpy.ops.object.mode_set(mode='OBJECT')
+            mask=ob.data.attributes.get('.sculpt_mask')
+            if mask:
+                if mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('Invalid mask attribute')
+                mask.data.foreach_set('value',np.zeros(len(mask.data),dtype=np.float32))
+            ob.data.update(); ob.update_tag()
             if 'mrs_debris_preview' in ob: del ob['mrs_debris_preview']
-            if c.area: c.area.tag_redraw()
-            self.report({'INFO'},'マスク全解除 / Mask cleared')
+            c.view_layer.update()
+            self.report({'INFO'},f'{ob.name}: マスク全解除')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and ob.mode=='OBJECT' and c.object==ob: bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
 
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
@@ -1163,7 +1166,8 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
             box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
             box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
-            box.operator('mrs.clear_mask',text=tr('Clear all masks','マスク全解除'))
+            box.operator('mrs.clear_mask',text=tr('Clear active mesh mask','マスク全解除（作業中）')).use_target=False
+            box.operator('mrs.clear_mask',text=tr('Clear target mask','投影先のマスク全解除')).use_target=True
             box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
