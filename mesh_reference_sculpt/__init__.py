@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,14,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,14,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -19,6 +19,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
+    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description='Extra vertex rings retained around extraction; original mask unchanged')
     overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description='World-space distance to base surface')
     base_mask_steps: IntProperty(default=3,min=1,max=100)
     show_mask_region: BoolProperty(default=True)
@@ -1007,9 +1008,20 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             mask=ob.data.attributes.get('.sculpt_mask')
             if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('先に保護マスクを作成してください')
             values=np.empty(len(ob.data.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
-            values=1-values
+            selected=values<.5
+            # Expand on the original mesh graph, without changing the native mask.
+            steps=c.scene.mrs.extract_overlap_steps
+            if steps:
+                edges=np.empty(len(ob.data.edges)*2,dtype=np.int32)
+                ob.data.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
+                for _ in range(steps):
+                    prev=selected.copy()
+                    np.logical_or.at(selected,edges[:,0],prev[edges[:,1]])
+                    np.logical_or.at(selected,edges[:,1],prev[edges[:,0]])
             bm.from_mesh(ob.data); bm.verts.index_update()
-            bmesh.ops.delete(bm,geom=[v for v in bm.verts if values[v.index]<=.5],context='VERTS')
+            # Keep every original face touching the expanded selection.
+            remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts)]
+            if remove: bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
             if not bm.faces: raise ValueError('保護されていない面がありません')
             newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
@@ -1361,6 +1373,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
             box.label(text=tr('Use standard Sculpt Mask brush','標準マスクブラシで手動調整'))
             box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
+            box.prop(s,'extract_overlap_steps',text=tr('Extraction overlap rings','抽出時の重複幅（段数）'))
             box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','③ マスクされていない面を抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
