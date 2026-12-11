@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -620,13 +620,22 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             tree=BVHTree.FromBMesh(bm)
             hit,_,idx,_=tree.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
             if idx is None or bm.faces[idx] not in allowed: raise ValueError('マスク内の面をクリックしてください')
-            seed=bm.faces[idx]; nm=inv.to_3x3().transposed()
-            sign=-1 if ob.matrix_world.to_3x3().determinant()<0 else 1
+            seed=bm.faces[idx]
+            bm.normal_update()
+            # Compare actual world-space polygon winding with the direction
+            # toward the viewer, not the incoming ray or a stale normal.
+            toward=-direction.normalized()
+            def facing(f):
+                p=[ob.matrix_world@v.co for v in f.verts]
+                n=Vector((0,0,0))
+                for i in range(1,len(p)-1): n+=(p[i]-p[0]).cross(p[i+1]-p[0])
+                return n.normalized().dot(toward) if n.length>1e-15 else 0.0
             def flip_for_view(f):
-                return (nm@f.normal).dot(direction)*sign>0
+                return facing(f)<0
+            if abs(facing(seed))<1e-5: raise ValueError('面を斜めからではなく、表にしたい側からクリックしてください')
             remaining=set(allowed); flips=set()
             while remaining:
-                root=seed if seed in remaining else max(remaining,key=lambda f:abs((nm@f.normal).dot(direction)))
+                root=seed if seed in remaining else max(remaining,key=lambda f:abs(facing(f)))
                 state={root:flip_for_view(root)}; remaining.remove(root); stack=[root]
                 while stack:
                     f=stack.pop()
@@ -645,7 +654,12 @@ class MRS_OT_orient_mask(bpy.types.Operator):
                 flips.update(f for f,v in state.items() if v)
             if flips:
                 bmesh.ops.reverse_faces(bm,faces=list(flips))
-                bm.normal_update(); bm.to_mesh(ob.data); ob.data.update()
+                bm.normal_update()
+            if facing(seed)<=0: raise ValueError('表面方向の検証に失敗しました。変更は保存していません')
+            if flips:
+                bm.to_mesh(ob.data); ob.data.update(); ob.update_tag()
+            c.space_data.overlay.show_overlays=True
+            c.space_data.overlay.show_face_orientation=True
             self.report({'INFO'},f'反転した面 / Flipped faces: {len(flips)}')
             return {'FINISHED'}
         except Exception as ex:
@@ -827,7 +841,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.3',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
