@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,17,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,17,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1008,6 +1008,37 @@ class MRS_OT_hole_limit(bpy.types.Operator):
     bl_label='Limit mask using reference hole boundaries'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        self._work=self._process(c)
+        self._timer=c.window_manager.event_timer_add(.01,window=c.window)
+        c.window_manager.progress_begin(0,100)
+        c.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+    def _finish(self,c):
+        c.window_manager.event_timer_remove(self._timer)
+        c.window_manager.progress_end()
+        c.workspace.status_text_set(None)
+        if c.area: c.area.tag_redraw()
+    def modal(self,c,event):
+        if event.type=='ESC':
+            self._work.close()
+            self._finish(c)
+            self.report({'INFO'},'処理を中断しました')
+            return {'CANCELLED'}
+        if event.type!='TIMER': return {'RUNNING_MODAL'}
+        try:
+            progress,label=next(self._work)
+            c.window_manager.progress_update(progress)
+            c.workspace.status_text_set(f'{label} | Esc: Cancel')
+            if c.area: c.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        except StopIteration as done:
+            self._finish(c)
+            return done.value or {'CANCELLED'}
+        except Exception as ex:
+            self._finish(c)
+            self.report({'ERROR'},str(ex))
+            return {'CANCELLED'}
+    def _process(self,c):
         import bmesh
         s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
         if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
@@ -1018,6 +1049,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
             mesh=ob.data
             mask=mesh.attributes.get('.sculpt_mask')
             if not mask: raise ValueError('先に投影マスクを生成し反転してください')
+            yield 2,'境界を取得中 / Detecting boundaries'
             loops=boundary_loops(ref.data)
             if not loops: raise ValueError('閉じた境界がありません')
             n=len(mesh.vertices)
@@ -1025,23 +1057,30 @@ class MRS_OT_hole_limit(bpy.types.Operator):
             original=np.empty(n,dtype=np.float32)
             saved=mesh.attributes.get('mrs_hole_input')
             (saved if saved else mask).data.foreach_get('value',original)
+            yield 5,'頂点座標を取得中 / Reading vertices'
             coords=np.array([tuple(ob.matrix_world@v.co) for v in mesh.vertices],dtype=np.float64)
             edges=np.empty(len(mesh.edges)*2,dtype=np.int32); mesh.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
             mesh.calc_loop_triangles()
             tris=[tuple(t.vertices) for t in mesh.loop_triangles]
             if not tris: raise ValueError('作業メッシュに面がありません')
+            yield 10,'BVH構築中 / Building BVH'
             tree=BVHTree.FromPolygons([Vector(p) for p in coords],tris,all_triangles=True)
             import heapq
             from collections import deque
+            yield 15,'接続情報を構築中 / Building adjacency'
             adj=[[] for _ in range(n)]
-            for x,y in edges:
+            for ei,(x,y) in enumerate(edges):
+                if ei%50000==0: yield 15,'接続情報を構築中 / Building adjacency'
                 x=int(x); y=int(y); adj[x].append(y); adj[y].append(x)
             def path(a,b,pa,pb):
                 if a==b: return [a]
                 queue=[(float(np.linalg.norm(coords[a]-coords[b])),0.,a)]
                 cost={a:0.}; prev={}
                 segment=pb-pa; length2=max(float(segment@segment),1e-20)
+                iterations=0
                 while queue:
+                    iterations+=1
+                    if iterations%2000==0: yield None
                     _,g,v=heapq.heappop(queue)
                     if g!=cost.get(v): continue
                     if v==b:
@@ -1058,11 +1097,19 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                             cost[w]=ng; prev[w]=v
                             heapq.heappush(queue,(ng+float(np.linalg.norm(p-coords[b])),ng,w))
                 return None
+            def relay_path(gen,pct,label):
+                while True:
+                    try: next(gen)
+                    except StopIteration as done: return done.value
+                    yield pct,label
             result=np.zeros(n,dtype=bool); matched=0; failed=0
-            for loop in loops:
+            for li,loop in enumerate(loops):
+                pct=20+75*li/max(len(loops),1)
+                yield pct,f'境界 {li+1}/{len(loops)}: 対応点探索 / Matching'
                 rim=np.array([tuple(ref.matrix_world@ref.data.vertices[i].co) for i in loop])
                 anchors=[]
-                for pt in rim:
+                for pi,pt in enumerate(rim):
+                    if pi%500==0: yield pct,f'境界 {li+1}/{len(loops)}: 対応点 {pi}/{len(rim)}'
                     hit,normal,index,dist=tree.find_nearest(Vector(pt),s.hole_match)
                     if hit is None: continue
                     v=min(tris[index],key=lambda k:float(np.linalg.norm(coords[k]-pt)))
@@ -1070,8 +1117,9 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                 if len(anchors)>1 and anchors[0][0]==anchors[-1][0]: anchors.pop()
                 if len(anchors)<3: failed+=1; continue
                 ring=[]; valid=True
-                for (a,pa),(b,pb) in zip(anchors,anchors[1:]+anchors[:1]):
-                    route=path(a,b,pa,pb)
+                for ri,((a,pa),(b,pb)) in enumerate(zip(anchors,anchors[1:]+anchors[:1])):
+                    if ri%20==0: yield pct,f'境界 {li+1}/{len(loops)}: 輪郭 {ri}/{len(anchors)}'
+                    route=yield from relay_path(path(a,b,pa,pb),pct,f'境界 {li+1}/{len(loops)}: 輪郭 {ri+1}/{len(anchors)}')
                     if route is None: valid=False; break
                     ring.extend(route[:-1])
                 if not valid or len(set(ring))<3 or len(set(ring))!=len(ring):
@@ -1079,6 +1127,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                 barrier=set(ring)
                 result[ring]=True
                 # Flood each region adjacent to the closed surface path.
+                yield pct,f'境界 {li+1}/{len(loops)}: 内側を探索 / Flood fill'
                 seen=set(barrier); regions=[]
                 for v in ring:
                     for seed in adj[v]:
@@ -1086,6 +1135,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                         queue=deque([seed]); seen.add(seed); component=[]; votes=0
                         while queue:
                             w=queue.popleft(); component.append(w); votes+=int(original[w]>=.5)
+                            if len(component)%10000==0: yield pct,f'境界 {li+1}/{len(loops)}: 内側探索 {len(component)} 頂点'
                             for u in adj[w]:
                                 if u not in seen: seen.add(u); queue.append(u)
                         regions.append((component,votes))
@@ -1097,7 +1147,10 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                 result[interior]=True
                 if s.hole_limit_margin and s.hole_margin>0:
                     distances={v:0. for v in ring}; heap=[(0.,v) for v in ring]; heapq.heapify(heap)
+                    count=0
                     while heap:
+                        count+=1
+                        if count%2000==0: yield pct,f'境界 {li+1}/{len(loops)}: 余白を拡張 / Margin'
                         d,v=heapq.heappop(heap)
                         if d!=distances[v]: continue
                         result[v]=True
@@ -1108,6 +1161,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
                 matched+=1
             if failed: self.report({'WARNING'},f'輪郭または内外判定が不完全な境界: {failed}')
             if not result.any(): raise ValueError('対応面がありません。境界対応距離・余白・奥行きを調整してください')
+            yield 98,'マスクを反映中 / Applying mask'
             if not saved:
                 saved=mesh.attributes.new('mrs_hole_input','FLOAT','POINT'); saved.data.foreach_set('value',original)
             mask.data.foreach_set('value',result.astype(np.float32))
