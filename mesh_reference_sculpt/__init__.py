@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,6,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -355,11 +355,8 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
 class MRS_OT_project_hole(bpy.types.Operator):
     bl_idname='mrs.project_hole'
     bl_label='Project between meshes / 別メッシュ投影'
-    preview_only: BoolProperty(default=False)
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
-        import bmesh
-        from mathutils.geometry import intersect_point_tri_2d, tessellate_polygon
         ct=c.scene.mrs.projection_target; ref=c.scene.mrs.projection_source
         if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
             self.report({'ERROR'},'異なる投影元・投影先メッシュを指定し、編集モードを終了してください / Choose distinct source and target meshes'); return {'CANCELLED'}
@@ -382,67 +379,73 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 loops.append(poly)
             if not loops: raise ValueError('No closed boundary loops in view / 表示範囲に閉じた穴の境界がありません')
             margin=c.scene.mrs.hole_margin
-            bounds=[(min(q.x for q in poly)-max(0,margin),max(q.x for q in poly)+max(0,margin),min(q.y for q in poly)-max(0,margin),max(q.y for q in poly)+max(0,margin)) for poly in loops]
-            def in_margin(p):
-                x,y=p
-                for poly,(x0,x1,y0,y1) in zip(loops,bounds):
-                    if not (x0<=x<=x1 and y0<=y<=y1): continue
-                    contained=False
-                    for a,b in zip(poly,poly[1:]+poly[:1]):
-                        if (a.y>y)!=(b.y>y) and x<(b.x-a.x)*(y-a.y)/(b.y-a.y)+a.x: contained=not contained
-                    if margin==0:
-                        if contained: return True
-                        continue
-                    if margin>0 and contained: return True
-                    if margin<0 and not contained: continue
-                    near=False
-                    for a,b in zip(poly,poly[1:]+poly[:1]):
-                        ab=b-a
-                        t=max(0.,min(1.,(p-a).dot(ab)/max(ab.length_squared,1e-20)))
-                        if (p-a-t*ab).length_squared<=margin**2: near=True; break
-                    if (near if margin>0 else not near): return True
-                return False
-            pts=[ct.matrix_world@v.co for v in ct.data.vertices]
-            faces=[list(f.vertices) for f in ct.data.polygons]
-            if not faces: raise ValueError('Target has no faces')
-            tree=BVHTree.FromPolygons(pts,faces)
-            selected=set()
-            # Test each candidate vertex and face center against the first CT ray hit.
-            scale=max((max(p[i] for p in pts)-min(p[i] for p in pts)) for i in range(3))
-            eps=max(scale*1e-7,1e-8)
-            def visible(p):
-                xy=vu.location_3d_to_region_2d(region,rv,p)
-                if xy is None or not in_margin(xy): return False
-                d=vu.region_2d_to_vector_3d(region,rv,xy)
-                o=vu.region_2d_to_origin_3d(region,rv,xy,clamp=scale*4)
-                if (p-o).dot(d)<0: return False
-                hit,_,_,_=tree.ray_cast(o,d)
-                return hit is not None and (hit-p).length<=eps
-            for i,p in enumerate(pts):
-                if visible(p): selected.add(i)
-            for f in ct.data.polygons:
-                p=ct.matrix_world@f.center
-                if visible(p):
-                    # Do not include hidden vertices even when a face center is visible.
-                    for i in f.vertices:
-                        if visible(pts[i]): selected.add(i)
-            if not selected: raise ValueError('No visible target vertices inside boundary / 投影範囲に頂点がありません')
-            if self.preview_only:
-                clear_projection_preview()
-                # Draw only the computed target vertices; do not modify masks.
-                points=[pts[i] for i in sorted(selected)]
-                area=c.area
-                def draw():
-                    if bpy.context.area!=area: return
-                    sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
-                    sh.uniform_float('color',(1,.35,.05,1))
-                    gpu.state.point_size_set(3); gpu.state.depth_test_set('LESS_EQUAL')
-                    try: batch_for_shader(sh,'POINTS',{'pos':points}).draw(sh)
-                    finally: gpu.state.point_size_set(1); gpu.state.depth_test_set('NONE')
-                projection_preview['handle']=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_VIEW')
-                area.tag_redraw()
-                self.report({'INFO'},f'Preview: {len(selected)} vertices / プレビュー')
-                return {'FINISHED'}
+            # Rasterize polygon union using scanline intersections, then apply
+            # disk dilation/erosion for signed pixel margin.
+            pad=int(abs(margin))+2
+            w=region.width+2*pad; h=region.height+2*pad
+            raster=np.zeros((h,w),dtype=bool)
+            for poly in loops:
+                rows={}
+                for a,b in zip(poly,poly[1:]+poly[:1]):
+                    if a.y==b.y: continue
+                    if a.y>b.y: a,b=b,a
+                    lo=max(0,int(np.ceil(a.y+pad-.5)))
+                    hi=min(h,int(np.ceil(b.y+pad-.5)))
+                    for y in range(lo,hi):
+                        x=a.x+pad+(y+.5-pad-a.y)*(b.x-a.x)/(b.y-a.y)
+                        rows.setdefault(y,[]).append(x)
+                for y,xs in rows.items():
+                    xs.sort()
+                    for l,r in zip(xs[::2],xs[1::2]):
+                        raster[y,max(0,min(w,int(np.ceil(l-.5)))):max(0,min(w,int(np.ceil(r-.5))))]=True
+            if margin:
+                # Exact disk dilation/erosion via horizontal prefix sums.
+                src=raster if margin>0 else ~raster
+                radius=abs(margin); n=int(radius)
+                out=np.zeros_like(src)
+                prefix=np.pad(np.cumsum(src,axis=1,dtype=np.int32),((0,0),(1,0)))
+                x=np.arange(w)
+                for dy in range(-n,n+1):
+                    if abs(dy)>=h: continue
+                    dx=int(np.sqrt(max(0,radius*radius-dy*dy)))
+                    hits=prefix[:,np.minimum(w,x+dx+1)]>prefix[:,np.maximum(0,x-dx)]
+                    if dy>=0: out[dy:] |= hits[:h-dy]
+                    else: out[:h+dy] |= hits[-dy:]
+                raster=out if margin>0 else ~out
+            mesh=ct.data
+            if not len(mesh.polygons): raise ValueError('Target has no faces')
+            coords=np.empty(len(mesh.vertices)*3,dtype=np.float32)
+            mesh.vertices.foreach_get('co',coords); coords=coords.reshape(-1,3)
+            world=np.asarray(ct.matrix_world,dtype=np.float64)
+            matrix=np.asarray(rv.perspective_matrix,dtype=np.float64)@world
+            candidates=[]
+            for start in range(0,len(coords),250000):
+                v=coords[start:start+250000]
+                clip=v@matrix[:,:3].T+matrix[:,3]
+                valid=clip[:,3]>1e-10
+                ids=np.flatnonzero(valid)
+                ndc=clip[ids,:3]/clip[ids,3,None]
+                x=np.floor((ndc[:,0]+1)*region.width/2+pad).astype(np.int64)
+                y=np.floor((ndc[:,1]+1)*region.height/2+pad).astype(np.int64)
+                inside=(x>=pad)&(x<pad+region.width)&(y>=pad)&(y<pad+region.height)&(abs(ndc[:,2])<=1)
+                ids=ids[inside]; x=x[inside]; y=y[inside]
+                candidates.extend((start+ids[raster[y,x]]).tolist())
+            selected=[]
+            if candidates:
+                # Only ray-test vertices inside the raster; no redundant face-center pass.
+                pts=[Vector(v) for v in coords]
+                tree=BVHTree.FromPolygons(pts,[tuple(f.vertices) for f in mesh.polygons])
+                inv=ct.matrix_world.inverted()
+                scale=max(float(np.ptp(coords,axis=0).max()),1e-8)
+                eps=max(scale*1e-7,1e-8)
+                for k in candidates:
+                    p=ct.matrix_world@pts[k]
+                    xy=vu.location_3d_to_region_2d(region,rv,p)
+                    if xy is None: continue
+                    d=vu.region_2d_to_vector_3d(region,rv,xy)
+                    o=vu.region_2d_to_origin_3d(region,rv,xy)
+                    hit,_,_,_=tree.ray_cast(inv@o,(inv.to_3x3()@d).normalized())
+                    if hit is not None and (hit-pts[k]).length<=eps: selected.append(k)
             clear_projection_preview()
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             for ob in c.selected_objects: ob.select_set(False)
@@ -452,9 +455,9 @@ class MRS_OT_project_hole(bpy.types.Operator):
             if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'):
                 raise ValueError('Existing sculpt mask has incompatible type')
             if not mask: mask=ct.data.attributes.new('.sculpt_mask','FLOAT','POINT')
-            values=np.zeros(len(pts),dtype=np.float32); values[list(selected)]=1
+            values=np.zeros(len(mesh.vertices),dtype=np.float32); values[selected]=1
             mask.data.foreach_set('value',values)
-            ct.data.vertices.foreach_set('select',[i in selected for i in range(len(pts))])
+            ct.data.vertices.foreach_set('select',values.astype(bool))
             ct.data.update()
             if was_sculpt: bpy.ops.object.mode_set(mode='SCULPT')
             self.report({'INFO'},f'Projected mask to {len(selected)} visible target vertices')
@@ -464,6 +467,46 @@ class MRS_OT_project_hole(bpy.types.Operator):
         finally:
             if locals().get('was_sculpt',False) and ct.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
+
+class MRS_OT_extract_mask(bpy.types.Operator):
+    bl_idname='mrs.extract_mask'
+    bl_label='Extract masked mesh / マスク範囲を別メッシュに抽出'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        import bmesh
+        ob=c.scene.mrs.projection_target
+        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'投影先を指定し、ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
+        if c.object and c.object.mode not in {'OBJECT','SCULPT'}:
+            self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'; bm=bmesh.new(); newmesh=None; newob=None
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mask=ob.data.attributes.get('.sculpt_mask')
+            if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('マスクがありません')
+            values=np.empty(len(ob.data.vertices),dtype=np.float32)
+            mask.data.foreach_get('value',values)
+            bm.from_mesh(ob.data); bm.verts.index_update()
+            bmesh.ops.delete(bm,geom=[v for v in bm.verts if values[v.index]<.5],context='VERTS')
+            bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
+            if not bm.faces: raise ValueError('マスクに完全に含まれる面がありません')
+            newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
+            for mat in ob.data.materials: newmesh.materials.append(mat)
+            bm.to_mesh(newmesh)
+            attr=newmesh.attributes.get('.sculpt_mask')
+            if attr: newmesh.attributes.remove(attr)
+            newmesh.update()
+            newob=bpy.data.objects.new(ob.name+'_Extract',newmesh)
+            c.collection.objects.link(newob); newob.matrix_world=ob.matrix_world.copy()
+            self.report({'INFO'},f'抽出 / Extracted: {len(newmesh.polygons)} faces')
+            return {'FINISHED'}
+        except Exception as ex:
+            if newob: bpy.data.objects.remove(newob,do_unlink=True)
+            if newmesh and not newmesh.users: bpy.data.meshes.remove(newmesh)
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            bm.free()
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
 class MRS_OT_orient_mask(bpy.types.Operator):
     bl_idname='mrs.orient_mask'
@@ -758,15 +801,13 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
-        box=section('projection','Mesh-to-mesh projection','別メッシュへの投影')
+        box=section('projection','Projection and extraction','別メッシュへの投影・抽出')
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
-            box.operator('mrs.projection_boundary',text=tr('Detect hole boundaries','穴の境界を検出'))
             box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
             prop(box,'hole_margin')
-            box.operator('mrs.project_hole',text=tr('Preview projection','投影範囲プレビュー')).preview_only=True
-            box.operator('mrs.projection_clear',text=tr('Clear preview','プレビュー解除'))
-            box.operator('mrs.project_hole',text=tr('Apply mask projection','マスク投影を確定')).preview_only=False
+            box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
+            box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
@@ -799,7 +840,7 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
