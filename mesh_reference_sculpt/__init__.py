@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,10 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    debris_faces: IntProperty(name='Maximum faces',default=100,min=0)
+    debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0)
+    debris_all: BoolProperty(name='Keep largest component only',default=False)
+
     language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA')
     hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
     reference: PointerProperty(type=bpy.types.Object)
@@ -378,11 +382,73 @@ class MRS_OT_project_hole(bpy.types.Operator):
             bm.free()
             if locals().get('was_sculpt',False) and ct.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
+
+class MRS_OT_debris(bpy.types.Operator):
+    bl_idname='mrs.debris'
+    bl_label='Floating debris'
+    bl_options={'REGISTER','UNDO'}
+    remove: BoolProperty(default=False)
+    def execute(self,c):
+        import bmesh
+        ob=c.object; s=c.scene.mrs
+        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob==s.reference or ob.data.users>1 or ob.data.shape_keys:
+            self.report({'ERROR'},'Select a single-user CT mesh without shape keys / CTを選択してください'); return {'CANCELLED'}
+        if ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting:
+            self.report({'ERROR'},'Disable Dyntopo first / ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'; bm=bmesh.new()
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            bm.from_mesh(ob.data)
+            bm.verts.index_update()
+            remaining=set(bm.verts); components=[]
+            while remaining:
+                v=remaining.pop(); group=[v]; stack=[v]; faces=set()
+                while stack:
+                    v=stack.pop(); faces.update(v.link_faces)
+                    for e in v.link_edges:
+                        w=e.other_vert(v)
+                        if w in remaining: remaining.remove(w); group.append(w); stack.append(w)
+                components.append((group,faces))
+            if not components: return {'CANCELLED'}
+            # Preserve the largest component by face count, then vertex count.
+            main=max(range(len(components)),key=lambda i:(len(components[i][1]),len(components[i][0])))
+            def area(f):
+                p=[ob.matrix_world@v.co for v in f.verts]
+                return sum((p[i]-p[0]).cross(p[i+1]-p[0]).length*.5 for i in range(1,len(p)-1))
+            candidates=[]
+            for i,(vs,fs) in enumerate(components):
+                if i==main: continue
+                if s.debris_all or (len(fs)<=s.debris_faces and (s.debris_area==0 or sum(area(f) for f in fs)<=s.debris_area)):
+                    candidates.extend(vs)
+            ids=sorted(v.index for v in candidates)
+            import hashlib
+            signature=hashlib.sha256(repr((len(bm.verts),len(bm.edges),len(bm.faces),ids,s.debris_faces,s.debris_area,s.debris_all)).encode()).hexdigest()
+            if self.remove:
+                if ob.get('mrs_debris_preview')!=signature:
+                    self.report({'WARNING'},'Preview candidates first / 先に削除候補を確認してください'); return {'CANCELLED'}
+                bmesh.ops.delete(bm,geom=candidates,context='VERTS')
+                bm.to_mesh(ob.data); ob.pop('mrs_debris_preview',None)
+            else:
+                mask=ob.data.attributes.get('.sculpt_mask')
+                if not mask: mask=ob.data.attributes.new('.sculpt_mask','FLOAT','POINT')
+                values=np.zeros(len(bm.verts),dtype=np.float32); values[ids]=1
+                mask.data.foreach_set('value',values)
+                ob.data.vertices.foreach_set('select',[bool(x) for x in values])
+                ob['mrs_debris_preview']=signature
+            ob.data.update()
+            self.report({'INFO'},f'Floating debris / 浮遊ゴミ: {len(ids)} vertices')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            bm.free()
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+
 class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -420,6 +486,14 @@ class MRS_PT_panel(bpy.types.Panel):
         box.label(text=tr('Select non-manifold on ZEISS; then CT Sculpt Mode','ZEISSで非多様体を選択後、CTスカルプトモード'))
         prop(box,'hole_margin')
         box.operator('mrs.project_hole',text=tr('Project ZEISS hole to CT','CT最前面にマスク投影'))
+        box=l.box(); box.label(text=tr('Floating debris removal','浮遊ゴミ除去'))
+        box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
+        if not s.debris_all:
+            box.prop(s,'debris_faces',text=tr('Maximum faces','最大面数'))
+            box.prop(s,'debris_area',text=tr('Maximum area (0 = off)','最大面積（0＝無効）'))
+        box.operator('mrs.debris',text=tr('Preview debris mask','削除候補をマスク表示')).remove=False
+        box.operator('mrs.debris',text=tr('Delete previewed debris','確認済みのゴミを削除')).remove=True
+
 
 class MRS_OT_enum_choice(bpy.types.Operator):
     bl_idname='mrs.enum_choice'
@@ -439,7 +513,7 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
