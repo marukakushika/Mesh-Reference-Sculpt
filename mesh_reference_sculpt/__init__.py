@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -435,6 +435,64 @@ class MRS_OT_add_seed(bpy.types.Operator):
         ob.select_set(True); c.view_layer.objects.active=ob
         return {'FINISHED'}
 
+class MRS_OT_rim(bpy.types.Operator):
+    bl_idname='mrs.capture_rim'
+    bl_label='Capture selected rim edges'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        import bmesh
+        ob=c.object
+        if not ob or ob.type!='MESH' or ob.mode!='EDIT':
+            self.report({'ERROR'},'編集モードで縁の辺を選択してください'); return {'CANCELLED'}
+        bm=bmesh.from_edit_mesh(ob.data); bm.verts.index_update()
+        edges=[sorted(v.index for v in e.verts) for e in bm.edges if e.select]
+        if not edges: return {'CANCELLED'}
+        ob['mrs_rim_edges']=json.dumps(edges)
+        self.report({'INFO'},f'縁: {len(edges)} edges')
+        return {'FINISHED'}
+
+class MRS_OT_classify(bpy.types.Operator):
+    bl_idname='mrs.classify_sides'
+    bl_label='Classify inner and outer faces'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ob=c.scene.mrs.projection_target
+        if not ob or ob.mode!='OBJECT':
+            self.report({'ERROR'},'投影先をオブジェクトモードにしてください'); return {'CANCELLED'}
+        try:
+            rim={tuple(e) for e in json.loads(ob.get('mrs_rim_edges','[]'))}
+            if not rim: raise ValueError('投影先の縁を先に指定してください')
+            mesh=ob.data; pts=[ob.matrix_world@v.co for v in mesh.vertices]
+            polys=[tuple(f.vertices) for f in mesh.polygons]
+            tree=BVHTree.FromPolygons(pts,polys)
+            edges={}; adj=[[] for f in polys]
+            for i,f in enumerate(polys):
+                for x,y in zip(f,f[1:]+f[:1]):
+                    k=tuple(sorted((x,y)))
+                    if k not in rim: edges.setdefault(k,[]).append(i)
+            for fs in edges.values():
+                if len(fs)==2: a,b=fs; adj[a].append(b); adj[b].append(a)
+            labels=np.zeros(len(polys),dtype=np.int32)
+            for side,val in [('INNER',1),('OUTER',2)]:
+                for o in c.scene.objects:
+                    if o.get('mrs_seed_side')!=side: continue
+                    _,_,i,_=tree.find_nearest(o.matrix_world.translation)
+                    if i is None: continue
+                    if labels[i] and labels[i]!=val: raise ValueError('内外が接続しています。縁を追加してください')
+                    if labels[i]==val: continue
+                    labels[i]=val; stack=[i]
+                    while stack:
+                        for j in adj[stack.pop()]:
+                            if labels[j] and labels[j]!=val: raise ValueError('内外が接続しています。縁を追加してください')
+                            if not labels[j]: labels[j]=val; stack.append(j)
+            if not np.any(labels==1) or not np.any(labels==2): raise ValueError('内外両方の基準球が必要です')
+            attr=mesh.attributes.get('mrs_side') or mesh.attributes.new('mrs_side','INT','FACE')
+            attr.data.foreach_set('value',labels); mesh.update()
+            ob['mrs_side_counts']=[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]
+            self.report({'INFO'},'内外分類を保存しました'); return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
 class MRS_OT_project_hole(bpy.types.Operator):
     bl_idname='mrs.project_hole'
     bl_label='Project between meshes / 別メッシュ投影'
@@ -475,6 +533,12 @@ class MRS_OT_project_hole(bpy.types.Operator):
             mesh.loop_triangles.foreach_get('vertices',tri); tri=tri.reshape(-1,3)
             tree=BVHTree.FromPolygons(tp.tolist(),tri.tolist(),all_triangles=True)
             selected=set(); skipped=0
+            side_labels=None
+            attr=mesh.attributes.get('mrs_side')
+            if attr and list(ct.get('mrs_side_counts',[]))==[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]:
+                labels=np.empty(len(mesh.polygons),dtype=np.int32); attr.data.foreach_get('value',labels)
+                pi=np.empty(len(tri),dtype=np.int32); mesh.loop_triangles.foreach_get('polygon_index',pi)
+                side_labels=labels[pi]
             side=c.scene.mrs.projection_side
             seeds=[np.array(tuple(o.matrix_world.translation)) for o in c.scene.objects if o.get('mrs_seed_side')==side]
             if side!='AUTO' and not seeds: raise ValueError('指定側の基準球を配置してください')
@@ -528,6 +592,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
                     for ro,rd,limit in rays:
                         hit,hn,fi,d=tree.ray_cast(ro,rd,limit)
                         if hit is not None:
+                            if side_labels is not None and side!='AUTO' and side_labels[fi]!=(1 if side=='INNER' else 2): continue
                             score=(hit-p).length if side=='AUTO' else d
                             if score<best: seed=fi; best=score
                     if seed is not None: break
@@ -538,6 +603,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 candidate_faces=np.flatnonzero(np.any(eligible[tri],axis=1))
                 edge_map={}; allowed=set()
                 for fi in candidate_faces:
+                    if side_labels is not None and side!='AUTO' and side_labels[fi]!=(1 if side=='INNER' else 2): continue
                     t=tri[fi]; p=tp[t]; n=np.cross(p[1]-p[0],p[2]-p[0])
                     if np.linalg.norm(n)<1e-15: continue
                     allowed.add(int(fi))
@@ -974,6 +1040,8 @@ class MRS_PT_panel(bpy.types.Panel):
             row.operator('mrs.add_seed',text=tr('Add inner sphere','内側基準球を追加')).side='INNER'
             row.operator('mrs.add_seed',text=tr('Outer sphere','外側基準球')).side='OUTER'
             box.label(text=tr('Move spheres in Object Mode (G)','基準球はオブジェクトモードでG移動'))
+            box.operator('mrs.capture_rim',text=tr('Capture selected rim','選択した縁を登録'))
+            box.operator('mrs.classify_sides',text=tr('Classify sides','内外面を分類・更新'))
             box.prop(s,'projection_side',text=tr('Projection side','転写する側'))
             box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
             box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
@@ -1039,7 +1107,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
