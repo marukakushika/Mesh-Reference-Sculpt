@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,7 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
     reference: PointerProperty(type=bpy.types.Object)
     brush: EnumProperty(items=enum(['Smooth','Push','Extend','Offset']),default='Smooth')
     surface: EnumProperty(items=enum(['Plane','Quadratic','RBF','Poisson']),default='Quadratic')
@@ -308,18 +309,32 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 for a,b in zip(poly,poly[1:]+poly[:1]):
                     if (a.y>y)!=(b.y>y) and x<(b.x-a.x)*(y-a.y)/(b.y-a.y)+a.x: hit=not hit
                 return hit
+            margin=c.scene.mrs.hole_margin
+            def in_margin(p):
+                contained=inside(p)
+                if margin==0: return contained
+                if margin>0 and contained: return True
+                if margin<0 and not contained: return False
+                limit=abs(margin)**2
+                near=False
+                for a,b in zip(poly,poly[1:]+poly[:1]):
+                    ab=b-a
+                    t=max(0.,min(1.,(p-a).dot(ab)/max(ab.length_squared,1e-20)))
+                    if (p-a-t*ab).length_squared<=limit:
+                        near=True; break
+                return near if margin>0 else not near
             pts=[ct.matrix_world@v.co for v in ct.data.vertices]
             faces=[list(f.vertices) for f in ct.data.polygons]
             if not faces: raise ValueError('CT has no faces')
             tree=BVHTree.FromPolygons(pts,faces)
-            lo=np.min(np.array(poly),axis=0); hi=np.max(np.array(poly),axis=0)
+            lo=np.min(np.array(poly),axis=0); hi=np.max(np.array(poly),axis=0); lo-=max(0,margin); hi+=max(0,margin)
             selected=set()
             # Test each candidate vertex and face center against the first CT ray hit.
             scale=max((max(p[i] for p in pts)-min(p[i] for p in pts)) for i in range(3))
             eps=max(scale*1e-7,1e-8)
             def visible(p):
                 xy=vu.location_3d_to_region_2d(region,rv,p)
-                if xy is None or not (lo[0]<=xy.x<=hi[0] and lo[1]<=xy.y<=hi[1]) or not inside(xy): return False
+                if xy is None or not (lo[0]<=xy.x<=hi[0] and lo[1]<=xy.y<=hi[1]) or not in_margin(xy): return False
                 d=vu.region_2d_to_vector_3d(region,rv,xy)
                 o=vu.region_2d_to_origin_3d(region,rv,xy,clamp=scale*4)
                 if (p-o).dot(d)<0: return False
@@ -353,7 +368,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.4.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -373,7 +388,7 @@ class MRS_PT_panel(bpy.types.Panel):
         box.label(text='Select patch in Edit Mode first')
         for k in ['recon_cell','recon_depth','recon_smooth']: box.prop(s,k)
         box.prop(s,'recon_flip'); box.prop(s,'recon_holes'); box.operator('mrs.reconstruct')
-        box=l.box(); box.label(text='ZEISS Hole Projection'); box.label(text='Select ZEISS boundary; then CT'); box.operator('mrs.project_hole')
+        box=l.box(); box.label(text='ZEISS Hole Projection'); box.label(text='Select ZEISS boundary; then CT'); box.prop(s,'hole_margin'); box.operator('mrs.project_hole')
 classes=(MRSSettings,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_export,MRS_PT_panel)
 def register():
     for cls in classes:bpy.utils.register_class(cls)
