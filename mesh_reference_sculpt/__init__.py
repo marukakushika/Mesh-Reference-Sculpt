@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,7 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA')
     hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
     reference: PointerProperty(type=bpy.types.Object)
     brush: EnumProperty(items=enum(['Smooth','Push','Extend','Offset']),default='Smooth')
@@ -368,28 +369,64 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.2',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
-        l=self.layout;s=c.scene.mrs;l.prop(s,'reference');l.prop(s,'brush');
-        for k in ['radius','strength','reach','follow','preview']:l.prop(s,k)
-        if s.brush!='Offset' or s.normal=='Surface':l.prop(s,'surface')
-        if s.brush=='Offset':l.prop(s,'normal')
-        if s.brush=='Smooth':l.prop(s,'smooth')
+        l=self.layout; s=c.scene.mrs
+        l.prop(s,'language',expand=True)
+        ja=s.language=='JA'
+        labels={"reference":"参照メッシュ","brush":"ブラシ","radius":"ブラシ半径","strength":"強さ","reach":"参照探索半径","follow":"追従度","preview":"曲面プレビュー","surface":"曲面計算","normal":"法線計算","smooth":"平滑化方式","extend":"延長方式","depth":"深さ維持方式","fixed":"固定深さ","recon_cell":"セルサイズ","recon_depth":"深さの集計","recon_smooth":"残差平滑化","recon_flip":"表裏反転","recon_holes":"穴埋め最大セル数","hole_margin":"投影範囲の拡縮（px）"}
+        choices={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最近傍","Weighted":"加重平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離維持型","Distance":"距離加重","ARAP":"ARAP（未実装）","Edge constraints":"辺長制約","Per vertex":"頂点ごと","Local mean":"局所平均","Boundary interpolation":"境界補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
+        def tr(en,jp): return jp if ja else en
+        def prop(layout,k):
+            if ja and k in ('brush','surface','normal','smooth','extend','depth','recon_depth'):
+                row=layout.row(); row.label(text=labels[k])
+                row.menu('MRS_MT_'+k,text=choices.get(getattr(s,k),getattr(s,k)))
+            elif ja: layout.prop(s,k,text=labels.get(k,k))
+            else: layout.prop(s,k)
+        prop(l,'reference'); prop(l,'brush')
+        for k in ['radius','strength','reach','follow','preview']: prop(l,k)
+        if s.brush!='Offset' or s.normal=='Surface': prop(l,'surface')
+        if s.brush=='Offset': prop(l,'normal')
+        if s.brush=='Smooth': prop(l,'smooth')
         if s.brush=='Extend':
-            l.prop(s,'extend');l.prop(s,'depth');
-            if s.depth=='Fixed':l.prop(s,'fixed')
-        if s.surface=='Poisson' or s.extend=='ARAP':l.label(text='Poisson / ARAP: reserved in v0.1',icon='INFO')
-        l.label(text='Object Mode; Enter to commit');l.operator('mrs.brush');l.operator('mrs.export')
-        box=l.box(); box.label(text='Surface Reconstruction')
-        box.label(text='Select patch in Edit Mode first')
-        for k in ['recon_cell','recon_depth','recon_smooth']: box.prop(s,k)
-        box.prop(s,'recon_flip'); box.prop(s,'recon_holes'); box.operator('mrs.reconstruct')
-        box=l.box(); box.label(text='ZEISS Hole Projection'); box.label(text='Select ZEISS boundary; then CT'); box.prop(s,'hole_margin'); box.operator('mrs.project_hole')
-classes=(MRSSettings,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_export,MRS_PT_panel)
+            prop(l,'extend'); prop(l,'depth')
+            if s.depth=='Fixed': prop(l,'fixed')
+        if s.surface=='Poisson' or s.extend=='ARAP': l.label(text=tr('Poisson / ARAP: not implemented','ポアソン・ARAP：未実装'),icon='INFO')
+        l.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
+        l.operator('mrs.brush',text=tr('Reference brush session','参照ブラシ開始'))
+        l.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
+        box=l.box(); box.label(text=tr('Surface Reconstruction','表面再構築'))
+        box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
+        for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
+        box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
+        box=l.box(); box.label(text=tr('ZEISS Hole Projection','ZEISSの穴を投影'))
+        box.label(text=tr('Select ZEISS boundary; then CT','ZEISSの穴の境界を選択後、CTを選択'))
+        prop(box,'hole_margin')
+        box.operator('mrs.project_hole',text=tr('Project ZEISS hole to CT','CT最前面にマスク投影'))
+
+class MRS_OT_enum_choice(bpy.types.Operator):
+    bl_idname='mrs.enum_choice'
+    bl_label='Select option / 選択'
+    key: StringProperty()
+    value: StringProperty()
+    def execute(self,c):
+        if self.key not in ('brush','surface','normal','smooth','extend','depth','recon_depth'): return {'CANCELLED'}
+        setattr(c.scene.mrs,self.key,self.value)
+        return {'FINISHED'}
+
+def make_choice_menu(key):
+    def draw(self,c):
+        labels={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最近傍","Weighted":"加重平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離維持型","Distance":"距離加重","ARAP":"ARAP（未実装）","Edge constraints":"辺長制約","Per vertex":"頂点ごと","Local mean":"局所平均","Boundary interpolation":"境界補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
+        for item in c.scene.mrs.bl_rna.properties[key].enum_items:
+            op=self.layout.operator('mrs.enum_choice',text=labels.get(item.identifier,item.name))
+            op.key=key; op.value=item.identifier
+    return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
+choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
