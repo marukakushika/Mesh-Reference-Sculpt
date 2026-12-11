@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -614,7 +614,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.3',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -666,11 +666,6 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
-        box=section('recon','Surface Reconstruction','表面の再構築')
-        if box is not None:
-            box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
-            for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
-            box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
         box=section('projection','Mesh-to-mesh projection','別メッシュへの投影')
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
