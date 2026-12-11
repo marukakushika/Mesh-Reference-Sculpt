@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -18,6 +18,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_projection: BoolProperty(default=False)
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
+    projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
     projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20)
     projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5)
     projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5)
@@ -411,6 +412,29 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
         self.report({'INFO'},f'閉じた境界 / Closed boundaries: {len(loops)}')
         return {'FINISHED'}
 
+class MRS_OT_add_seed(bpy.types.Operator):
+    bl_idname='mrs.add_seed'
+    bl_label='Add movable reference sphere'
+    bl_options={'REGISTER','UNDO'}
+    side: EnumProperty(items=[('INNER','Inner',''),('OUTER','Outer','')])
+    def execute(self,c):
+        if not c.preferences.edit.use_global_undo: return {'CANCELLED'}
+        if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+        if self.side=='OUTER':
+            existing=next((o for o in c.scene.objects if o.get('mrs_seed_side')=='OUTER'),None)
+            if existing:
+                for o in c.selected_objects: o.select_set(False)
+                existing.select_set(True); c.view_layer.objects.active=existing
+                return {'FINISHED'}
+        ob=bpy.data.objects.new('MRS '+self.side+' reference',None)
+        c.collection.objects.link(ob)
+        ob.empty_display_type='SPHERE'; ob.empty_display_size=1
+        ob.location=c.scene.cursor.location; ob.show_in_front=True
+        ob['mrs_seed_side']=self.side
+        for o in c.selected_objects: o.select_set(False)
+        ob.select_set(True); c.view_layer.objects.active=ob
+        return {'FINISHED'}
+
 class MRS_OT_project_hole(bpy.types.Operator):
     bl_idname='mrs.project_hole'
     bl_label='Project between meshes / 別メッシュ投影'
@@ -451,6 +475,9 @@ class MRS_OT_project_hole(bpy.types.Operator):
             mesh.loop_triangles.foreach_get('vertices',tri); tri=tri.reshape(-1,3)
             tree=BVHTree.FromPolygons(tp.tolist(),tri.tolist(),all_triangles=True)
             selected=set(); skipped=0
+            side=c.scene.mrs.projection_side
+            seeds=[np.array(tuple(o.matrix_world.translation)) for o in c.scene.objects if o.get('mrs_seed_side')==side]
+            if side!='AUTO' and not seeds: raise ValueError('指定側の基準球を配置してください')
             reach=c.scene.mrs.projection_search
             margin=c.scene.mrs.projection_margin_world
             for loop in loops:
@@ -486,27 +513,33 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 if not len(ids): skipped+=1; continue
                 base=sf.project(tp[ids]); normal=sf.normals(base)
                 residual=np.linalg.norm(tp[ids]-base,axis=1)
-                # Seed one connected sheet using the closest compatible triangle.
+                # Start at an interior sample near the center of the footprint.
                 seed=None; best=float('inf')
-                for k in np.argsort(residual)[:min(128,len(ids))]:
-                    if residual[k]>reach: break
+                order=np.argsort(np.linalg.norm(q[ids,:2]-poly.mean(0),axis=1))[:min(32,len(ids))]
+                for k in order:
                     p=Vector(base[k]); n=Vector(normal[k])
-                    for sign in (-1,1):
-                        hit,hn,fi,d=tree.ray_cast(p,n*sign,reach)
-                        if hit is not None and abs(hn.dot(n))>=.35 and d<best:
-                            seed=fi; best=d
+                    if side=='AUTO':
+                        rays=[(p,n*sign,reach) for sign in (-1,1)]
+                    else:
+                        marker=min(seeds,key=lambda v:np.linalg.norm(v-base[k]))
+                        sign=1 if np.dot(marker-base[k],normal[k])>=0 else -1
+                        d=n*sign
+                        rays=[(p+d*reach,-d,2*reach)]
+                    for ro,rd,limit in rays:
+                        hit,hn,fi,d=tree.ray_cast(ro,rd,limit)
+                        if hit is not None:
+                            score=(hit-p).length if side=='AUTO' else d
+                            if score<best: seed=fi; best=score
+                    if seed is not None: break
                 if seed is None: skipped+=1; continue
                 # Face-connected flood constrained to footprint, distance and
                 # unsigned normal alignment; do not jump to disconnected layers.
-                eligible=np.zeros(len(tp),dtype=bool); eligible[ids[residual<=reach]]=True
+                eligible=np.zeros(len(tp),dtype=bool); eligible[ids]=True
                 candidate_faces=np.flatnonzero(np.any(eligible[tri],axis=1))
                 edge_map={}; allowed=set()
                 for fi in candidate_faces:
                     t=tri[fi]; p=tp[t]; n=np.cross(p[1]-p[0],p[2]-p[0])
                     if np.linalg.norm(n)<1e-15: continue
-                    center=p.mean(0)[None,:]; sn=sf.normals(center)[0]
-                    if abs(unit(n)@sn)<.35: continue
-                    if np.linalg.norm(center-sf.project(center))>reach: continue
                     allowed.add(int(fi))
                     for x,y in zip(t,np.roll(t,-1)): edge_map.setdefault(tuple(sorted((int(x),int(y)))),[]).append(int(fi))
                 if seed not in allowed: skipped+=1; continue
@@ -937,6 +970,11 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
             box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
+            row=box.row(align=True)
+            row.operator('mrs.add_seed',text=tr('Add inner sphere','内側基準球を追加')).side='INNER'
+            row.operator('mrs.add_seed',text=tr('Outer sphere','外側基準球')).side='OUTER'
+            box.label(text=tr('Move spheres in Object Mode (G)','基準球はオブジェクトモードでG移動'))
+            box.prop(s,'projection_side',text=tr('Projection side','転写する側'))
             box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
             box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
             box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
@@ -1001,7 +1039,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
