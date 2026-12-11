@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,3,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -269,11 +269,91 @@ class MRS_OT_reconstruct(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
+
+class MRS_OT_project_hole(bpy.types.Operator):
+    bl_idname='mrs.project_hole'
+    bl_label='Project ZEISS hole to CT'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        import bmesh
+        from mathutils.geometry import intersect_point_tri_2d, tessellate_polygon
+        ct=c.object; ref=c.scene.mrs.reference
+        if not ct or ct.type!='MESH' or ct.mode!='OBJECT' or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
+            self.report({'ERROR'},'Select CT in Object Mode; set ZEISS reference with selected hole boundary'); return {'CANCELLED'}
+        if ct.data.users>1:
+            self.report({'ERROR'},'CT must have single-user mesh data'); return {'CANCELLED'}
+        bm=bmesh.new()
+        try:
+            bm.from_mesh(ref.data)
+            edges=[e for e in bm.edges if e.is_boundary and e.select]
+            adj={}
+            for e in edges:
+                x,y=e.verts; adj.setdefault(x,[]).append(y); adj.setdefault(y,[]).append(x)
+            if len(adj)<3 or any(len(v)!=2 for v in adj.values()):
+                raise ValueError('Select one complete closed ZEISS boundary loop')
+            start=next(iter(adj)); loop=[start]; prev=None; cur=start
+            while True:
+                nxt=next(v for v in adj[cur] if v!=prev)
+                if nxt==start: break
+                if nxt in loop: raise ValueError('Invalid boundary')
+                loop.append(nxt); prev,cur=cur,nxt
+            if len(loop)!=len(adj): raise ValueError('Select only one hole at a time')
+            region=next(r for r in c.area.regions if r.type=='WINDOW')
+            rv=c.space_data.region_3d
+            poly=[vu.location_3d_to_region_2d(region,rv,ref.matrix_world@v.co) for v in loop]
+            if any(p is None for p in poly): raise ValueError('Keep entire hole in view')
+            # Even-odd polygon containment in the current view.
+            def inside(p):
+                x,y=p; hit=False
+                for a,b in zip(poly,poly[1:]+poly[:1]):
+                    if (a.y>y)!=(b.y>y) and x<(b.x-a.x)*(y-a.y)/(b.y-a.y)+a.x: hit=not hit
+                return hit
+            pts=[ct.matrix_world@v.co for v in ct.data.vertices]
+            faces=[list(f.vertices) for f in ct.data.polygons]
+            if not faces: raise ValueError('CT has no faces')
+            tree=BVHTree.FromPolygons(pts,faces)
+            lo=np.min(np.array(poly),axis=0); hi=np.max(np.array(poly),axis=0)
+            selected=set()
+            # Test each candidate vertex and face center against the first CT ray hit.
+            scale=max((max(p[i] for p in pts)-min(p[i] for p in pts)) for i in range(3))
+            eps=max(scale*1e-7,1e-8)
+            def visible(p):
+                xy=vu.location_3d_to_region_2d(region,rv,p)
+                if xy is None or not (lo[0]<=xy.x<=hi[0] and lo[1]<=xy.y<=hi[1]) or not inside(xy): return False
+                d=vu.region_2d_to_vector_3d(region,rv,xy)
+                o=vu.region_2d_to_origin_3d(region,rv,xy,clamp=scale*4)
+                if (p-o).dot(d)<0: return False
+                hit,_,_,_=tree.ray_cast(o,d)
+                return hit is not None and (hit-p).length<=eps
+            for i,p in enumerate(pts):
+                if visible(p): selected.add(i)
+            for f in ct.data.polygons:
+                p=ct.matrix_world@f.center
+                if visible(p):
+                    # Do not include hidden vertices even when a face center is visible.
+                    for i in f.vertices:
+                        if visible(pts[i]): selected.add(i)
+            if not selected: raise ValueError('No visible CT vertices inside hole; check view and alignment')
+            mask=ct.data.attributes.get('.sculpt_mask')
+            if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'):
+                raise ValueError('Existing sculpt mask has incompatible type')
+            if not mask: mask=ct.data.attributes.new('.sculpt_mask','FLOAT','POINT')
+            values=np.zeros(len(pts),dtype=np.float32); values[list(selected)]=1
+            mask.data.foreach_set('value',values)
+            ct.data.vertices.foreach_set('select',[i in selected for i in range(len(pts))])
+            ct.data.update()
+            self.report({'INFO'},f'Projected hole to {len(selected)} visible CT vertices')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            bm.free()
+
 class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.3.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.4.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -292,8 +372,9 @@ class MRS_PT_panel(bpy.types.Panel):
         box=l.box(); box.label(text='Surface Reconstruction')
         box.label(text='Select patch in Edit Mode first')
         for k in ['recon_cell','recon_depth','recon_smooth']: box.prop(s,k)
-        box.operator('mrs.reconstruct')
-classes=(MRSSettings,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_export,MRS_PT_panel)
+        box.prop(s,'recon_flip'); box.prop(s,'recon_holes'); box.operator('mrs.reconstruct')
+        box=l.box(); box.label(text='ZEISS Hole Projection'); box.label(text='Select ZEISS boundary; then CT'); box.operator('mrs.project_hole')
+classes=(MRSSettings,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_export,MRS_PT_panel)
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
