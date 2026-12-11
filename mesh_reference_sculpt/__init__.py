@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -18,6 +18,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_projection: BoolProperty(default=False)
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
+    projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5)
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
@@ -430,11 +431,63 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 inside=(x>=pad)&(x<pad+region.width)&(y>=pad)&(y<pad+region.height)
                 ids=ids[inside]; x=x[inside]; y=y[inside]
                 candidates.extend((start+ids[raster[y,x]]).tolist())
-            # Through projection: include every vertex inside the screen mask,
-            # irrespective of depth, occlusion or face orientation.
-            selected=candidates
+            # Rasterize target triangles into a GPU depth buffer, without
+            # backface culling. Compare candidate vertex depths to nearby pixels.
+            selected=[]
+            if candidates:
+                from gpu.types import GPUOffScreen
+                from mathutils import Matrix
+                mesh.calc_loop_triangles()
+                tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
+                mesh.loop_triangles.foreach_get('vertices',tris)
+                width,height=region.width,region.height
+                off=gpu.types.GPUOffScreen(width,height)
+                try:
+                    with off.bind():
+                        fb=gpu.state.active_framebuffer_get()
+                        fb.clear(color=(0,0,0,0),depth=1.0)
+                        gpu.state.depth_test_set('LESS_EQUAL')
+                        gpu.state.depth_mask_set(True)
+                        gpu.state.face_culling_set('NONE')
+                        try:
+                            with gpu.matrix.push_pop():
+                                with gpu.matrix.push_pop_projection():
+                                    gpu.matrix.load_matrix(Matrix.Identity(4))
+                                    gpu.matrix.load_projection_matrix(Matrix(matrix.tolist()))
+                                    sh=gpu.shader.from_builtin('UNIFORM_COLOR')
+                                    batch=batch_for_shader(sh,'TRIS',{'pos':coords},indices=tris.reshape(-1,3))
+                                    sh.bind(); sh.uniform_float('color',(1,1,1,1)); batch.draw(sh)
+                            buf=fb.read_depth(0,0,width,height)
+                            buf.dimensions=width*height
+                            depth=np.array(buf,dtype=np.float32).reshape(height,width)
+                        finally:
+                            gpu.state.depth_mask_set(False)
+                            gpu.state.depth_test_set('NONE')
+                finally:
+                    off.free()
+                # Compare in view-space units, not nonlinear depth-buffer units.
+                proj=np.asarray(rv.window_matrix,dtype=np.float64)
+                invproj=np.linalg.inv(proj)
+                def view_z(z):
+                    q=z*2-1
+                    return (invproj[2,2]*q+invproj[2,3])/(invproj[3,2]*q+invproj[3,3])
+                tolerance=c.scene.mrs.projection_depth
+                for start in range(0,len(candidates),250000):
+                    ids=np.asarray(candidates[start:start+250000],dtype=np.int64)
+                    clip=coords[ids]@matrix[:,:3].T+matrix[:,3]
+                    ndc=clip[:,:3]/clip[:,3,None]
+                    x=np.clip(np.floor((ndc[:,0]+1)*width/2).astype(int),0,width-1)
+                    y=np.clip(np.floor((ndc[:,1]+1)*height/2).astype(int),0,height-1)
+                    z=view_z((ndc[:,2]+1)/2)
+                    best=np.full(len(ids),np.inf)
+                    for dy in (-1,0,1):
+                        for dx in (-1,0,1):
+                            d=depth[np.clip(y+dy,0,height-1),np.clip(x+dx,0,width-1)]
+                            delta=np.where(d<1,np.abs(view_z(d)-z),np.inf)
+                            best=np.minimum(best,delta)
+                    selected.extend(ids[best<=tolerance].tolist())
             if not selected:
-                raise ValueError(f'投影結果が空です: 境界 {len(loops)} / 範囲内頂点 0。既存マスクは保持しました')
+                raise ValueError(f'投影結果が空です: 境界 {len(loops)} / 範囲内頂点 {len(candidates)} / 深度通過 0。既存マスクは保持しました')
             clear_projection_preview()
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             for ob in c.selected_objects: ob.select_set(False)
@@ -797,6 +850,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
             box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
             prop(box,'hole_margin')
+            box.prop(s,'projection_depth',text=tr('Depth tolerance','深度許容幅'))
             box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
             box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
