@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,7 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
     debris_faces: IntProperty(name='Maximum faces',default=100,min=0)
     debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0)
     debris_all: BoolProperty(name='Keep largest component only',default=False)
@@ -444,11 +445,114 @@ class MRS_OT_debris(bpy.types.Operator):
             bm.free()
             if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
+
+class MRS_OT_bridge(bpy.types.Operator):
+    bl_idname='mrs.bridge'
+    bl_label='Mesh Bridge / メッシュブリッジ'
+    bl_options={'REGISTER','UNDO'}
+    def invoke(self,c,e):
+        if c.area.type!='VIEW_3D' or not c.object or c.object.type!='MESH' or c.object.mode!='OBJECT':
+            self.report({'ERROR'},'Select mesh in Object Mode / オブジェクトモードでメッシュを選択'); return {'CANCELLED'}
+        self.target=c.object; self.area=c.area
+        self.region=next(r for r in c.area.regions if r.type=='WINDOW')
+        self.rv=c.space_data.region_3d
+        self.points=[]; self.undo=[]; self.redo=[]; self.cache=None
+        self.h1=bpy.types.SpaceView3D.draw_handler_add(self.draw3,(),'WINDOW','POST_VIEW')
+        self.h2=bpy.types.SpaceView3D.draw_handler_add(self.draw2,(),'WINDOW','POST_PIXEL')
+        self.area.header_text_set('Click boundary in order / Ctrl+Z / Ctrl+Shift+Z / Enter / Esc')
+        c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+    def geometry(self):
+        from mathutils.geometry import tessellate_polygon
+        import math
+        spacing=bpy.context.scene.mrs.bridge_spacing
+        key=(tuple(tuple(p) for p in self.points),spacing)
+        if self.cache and self.cache[0]==key: return self.cache[1:]
+        p=self.points
+        if len(p)<3: return [],[]
+        if len(p)==4:
+            a,b,c,d=p
+            n=max(1,min(256,math.ceil(max((b-a).length,(c-d).length)/spacing)))
+            m=max(1,min(256,math.ceil(max((d-a).length,(c-b).length)/spacing)))
+            v=[a.lerp(b,i/n).lerp(d.lerp(c,i/n),j/m) for j in range(m+1) for i in range(n+1)]
+            f=[]
+            for j in range(m):
+                for i in range(n):
+                    k=j*(n+1)+i; l=k+n+1; f.extend([(k,k+1,l+1),(k,l+1,l)])
+        else:
+            v=list(p); f=[tuple(t) for t in tessellate_polygon([v])]
+            # Uniform midpoint refinement, sharing edge vertices.
+            for _ in range(8):
+                if not f or len(f)*4>131072 or max((v[a]-v[b]).length for t in f for a,b in zip(t,t[1:]+t[:1]))<=spacing: break
+                mids={}; nf=[]
+                def mid(a,b):
+                    k=tuple(sorted((a,b)))
+                    if k not in mids: mids[k]=len(v); v.append((v[a]+v[b])*.5)
+                    return mids[k]
+                for a,b,c in f:
+                    x,y,z=mid(a,b),mid(b,c),mid(c,a); nf.extend([(a,x,z),(x,b,y),(z,y,c),(x,y,z)])
+                f=nf
+        self.cache=(key,v,f); return v,f
+    def draw3(self):
+        if bpy.context.area!=self.area or not self.points: return
+        sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
+        gpu.state.blend_set('ALPHA')
+        try:
+            sh.uniform_float('color',(1,.65,.1,1)); gpu.state.point_size_set(9)
+            batch_for_shader(sh,'POINTS',{'pos':self.points}).draw(sh)
+            if len(self.points)>1: batch_for_shader(sh,'LINE_STRIP',{'pos':self.points+([self.points[0]] if len(self.points)>2 else [])}).draw(sh)
+            v,f=self.geometry()
+            if f:
+                sh.uniform_float('color',(.1,.8,.55,.25)); batch_for_shader(sh,'TRIS',{'pos':v},indices=f).draw(sh)
+                edges=list({tuple(sorted((t[i],t[(i+1)%3]))) for t in f for i in range(3)})
+                sh.uniform_float('color',(.1,.6,.4,.8)); batch_for_shader(sh,'LINES',{'pos':v},indices=edges).draw(sh)
+        finally:
+            gpu.state.point_size_set(1); gpu.state.blend_set('NONE')
+    def draw2(self):
+        import blf
+        if bpy.context.area!=self.area: return
+        for i,p in enumerate(self.points):
+            q=vu.location_3d_to_region_2d(self.region,self.rv,p)
+            if q is not None:
+                blf.position(0,q.x+8,q.y+8,0); blf.size(0,14); blf.color(0,1,.7,.1,1); blf.draw(0,str(i+1))
+    def finish(self):
+        bpy.types.SpaceView3D.draw_handler_remove(self.h1,'WINDOW')
+        bpy.types.SpaceView3D.draw_handler_remove(self.h2,'WINDOW')
+        self.area.header_text_set(None); self.area.tag_redraw()
+    def modal(self,c,e):
+        if e.value!='PRESS': return {'PASS_THROUGH'}
+        if e.type=='ESC': self.finish(); return {'CANCELLED'}
+        if e.ctrl and e.type=='Z':
+            src,dst=(self.redo,self.undo) if e.shift else (self.undo,self.redo)
+            if src: dst.append(list(self.points)); self.points=src.pop()
+        elif e.type in {'RET','NUMPAD_ENTER'}:
+            try:
+                v,f=self.geometry()
+                if not f: self.report({'WARNING'},'Choose at least 3 boundary points'); return {'RUNNING_MODAL'}
+                mesh=bpy.data.meshes.new('Bridge patch'); mesh.from_pydata(v,[],f); mesh.update()
+                ob=bpy.data.objects.new('Bridge patch',mesh); c.collection.objects.link(ob); ob.color=(.15,.8,.55,1)
+                self.finish(); return {'FINISHED'}
+            except Exception as ex: self.report({'ERROR'},str(ex)); return {'RUNNING_MODAL'}
+        elif e.type=='BACK_SPACE':
+            if self.points: self.undo.append(list(self.points)); self.redo.clear(); self.points.pop()
+        elif e.type=='LEFTMOUSE':
+            x=e.mouse_x-self.region.x; y=e.mouse_y-self.region.y
+            if not (0<=x<self.region.width and 0<=y<self.region.height): return {'PASS_THROUGH'}
+            for i,p in enumerate(self.points):
+                q=vu.location_3d_to_region_2d(self.region,self.rv,p)
+                if q is not None and (q-Vector((x,y))).length<14:
+                    self.undo.append(list(self.points)); self.redo.clear(); self.points.pop(i); self.area.tag_redraw(); return {'RUNNING_MODAL'}
+            origin=vu.region_2d_to_origin_3d(self.region,self.rv,(x,y)); direction=vu.region_2d_to_vector_3d(self.region,self.rv,(x,y))
+            obj=self.target.evaluated_get(c.evaluated_depsgraph_get()); inv=obj.matrix_world.inverted()
+            hit,loc,_,_=obj.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
+            if hit: self.undo.append(list(self.points)); self.redo.clear(); self.points.append(obj.matrix_world@loc)
+        else: return {'PASS_THROUGH'}
+        self.area.tag_redraw(); return {'RUNNING_MODAL'}
+
 class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -478,6 +582,10 @@ class MRS_PT_panel(bpy.types.Panel):
         l.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
         l.operator('mrs.brush',text=tr('Reference brush session','参照ブラシ開始'))
         l.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
+        box=l.box(); box.label(text=tr('Mesh Bridge','メッシュブリッジ'))
+        box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
+        box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
+        box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面生成'))
         box=l.box(); box.label(text=tr('Surface Reconstruction','表面再構築'))
         box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
         for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
@@ -513,7 +621,7 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
