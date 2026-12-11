@@ -49,3 +49,13 @@ Outer is now the default. Reverse upper direction flips the fitted reference nor
 
 ## v0.3.1 — In-session undo / redo
 Ctrl+Z undoes the last completed brush stroke; during a drag it cancels the current stroke instead. Ctrl+Shift+Z redoes an undone stroke. New strokes clear redo history. History stores affected vertex indices and before/after coordinates, up to 50 strokes or approximately 128 MiB, retaining at least the newest stroke. Enter commits the session; Esc restores the original session geometry. Reconstruction remains a separate Blender undoable operator. Blender runtime validation pending.
+
+
+## v0.4.0 — ZEISS Hole Projection
+
+1. Set ZEISS as Reference. In ZEISS Edit Mode select exactly one complete closed boundary edge loop; return to Object Mode.
+2. Select CT as active object. Orient the viewport to face the hole from the desired outer side (orthographic recommended).
+3. Reference Sculpt > ZEISS Hole Projection > Project ZEISS hole to CT.
+4. The operator replaces the CT sculpt mask and vertex selection. In Sculpt Mode the mask marks the selected region (invert if you want to sculpt inside it); in Edit Mode use vertex selection. Ctrl+Z undoes the operation.
+
+The boundary is projected into the current viewport. Each CT vertex inside the projected polygon is tested against the first CT BVH ray intersection. Hidden layers are excluded. No geometry is changed. One loop at a time; coarse meshes may leave gaps at the outline; no clipping or topology subdivision. Runtime in Blender not yet verified. Existing reconstruction flip and hole controls are also exposed in the panel.
