@@ -99,3 +99,8 @@ Preview disconnected components as a sculpt mask before deleting. Largest compon
 同じReference Sculptパネルで使用。オブジェクトモードで対象メッシュを選択し、メッシュ間隔を設定、点の選択を開始。外周に沿って3点以上をクリック。番号・三角面プレビューを表示。再クリックまたはBackspaceで点を削除、Ctrl+Z / Ctrl+Shift+Zで点のUndo/Redo、Enterで別オブジェクトの三角面パッチを生成、Escでキャンセル。4点は従来の格子方式、その他は多角形三角形分割と共有辺の細分化。細分化上限あり。自己交差しない外周順を指定すること。自動接合なし。既存の参照ブラシ、再構築、マスク投影、浮遊ゴミ除去を保持。Blender実機未検証。
 
 Object Mode, select target, pick 3+ points in boundary order. Numbered points, triangle preview, point undo/redo, Enter creates a separate patch, Esc cancels. No automatic welding. Runtime untested.
+
+
+## v0.5.1 — 別メッシュ投影 / Mesh-to-mesh projection
+
+参照ブラシとは独立した投影元・投影先メッシュの指定欄。非多様体境界を選択ボタンは投影元の境界辺のみを選択し、オブジェクトモードに戻る。手動選択も可。投影先を指定し、現在の視点で拡縮(px)を設定、投影範囲プレビューで橙色の候補頂点を表示。設定や視点変更後はプレビューボタンを再度押す。プレビューはマスクを変更しない。確定時は再計算し、投影先をアクティブにしてスカルプトモードへ移行し、既存マスクを置換。閉じた選択境界と投影先の最前面のみ対象。実機未検証。
