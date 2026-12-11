@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,14,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,14,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -19,7 +19,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
-    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description='Extra vertex rings retained around extraction; original mask unchanged')
+    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description='Symmetric mask outline rings; invariant under inversion')
     overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description='World-space distance to base surface')
     base_mask_steps: IntProperty(default=3,min=1,max=100)
     show_mask_region: BoolProperty(default=True)
@@ -989,10 +989,51 @@ class MRS_OT_native_mask_adjust(bpy.types.Operator):
             bpy.ops.sculpt.mask_filter(filter_type='GROW' if self.action=='GROW' else 'SHRINK',iterations=1,auto_iteration_count=False)
         return {'FINISHED'}
 
+def mask_outline_band(mesh,values,steps):
+    side=values>=.5
+    edges=np.empty(len(mesh.edges)*2,dtype=np.int32)
+    mesh.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
+    band=np.zeros(len(side),dtype=bool)
+    if steps<=0: return band
+    crossing=edges[side[edges[:,0]]!=side[edges[:,1]]]
+    band[crossing.ravel()]=True
+    for _ in range(steps-1):
+        prev=band.copy()
+        np.logical_or.at(band,edges[:,0],prev[edges[:,1]])
+        np.logical_or.at(band,edges[:,1],prev[edges[:,0]])
+    return band
+
+class MRS_OT_outline_mask(bpy.types.Operator):
+    bl_idname='mrs.outline_mask'
+    bl_label='Create mask outline band'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ob=c.scene.mrs.projection_target
+        if not ob or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'作業メッシュを選択しDyntopoを解除してください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
+            if not mask: raise ValueError('先にマスクを作成してください')
+            values=np.empty(len(mesh.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
+            band=mask_outline_band(mesh,values,c.scene.mrs.extract_overlap_steps)
+            if not band.any(): raise ValueError('マスク境界がありません。輪郭幅を1以上にしてください')
+            # Store separately so native inversion never changes the shared band.
+            clip_attribute(mesh,'mrs_outline_band','POINT',band)
+            mesh.update(); ob.update_tag()
+            self.report({'INFO'},f'輪郭帯: {int(band.sum())} 頂点（抽出時に両側へ追加）')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
-    bl_label='Extract masked mesh / マスク範囲を別メッシュに抽出'
+    bl_label='Extract mesh with outline band'
     bl_options={'REGISTER','UNDO'}
+    masked: BoolProperty(default=False)
     def execute(self,c):
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
@@ -1008,16 +1049,10 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             mask=ob.data.attributes.get('.sculpt_mask')
             if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('先に保護マスクを作成してください')
             values=np.empty(len(ob.data.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
-            selected=values<.5
-            # Expand on the original mesh graph, without changing the native mask.
-            steps=c.scene.mrs.extract_overlap_steps
-            if steps:
-                edges=np.empty(len(ob.data.edges)*2,dtype=np.int32)
-                ob.data.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
-                for _ in range(steps):
-                    prev=selected.copy()
-                    np.logical_or.at(selected,edges[:,0],prev[edges[:,1]])
-                    np.logical_or.at(selected,edges[:,1],prev[edges[:,0]])
+            selected=values>=.5 if self.masked else values<.5
+            # Recompute from current mask, so manual edits and inversion are safe.
+            band=mask_outline_band(ob.data,values,c.scene.mrs.extract_overlap_steps)
+            selected |= band
             bm.from_mesh(ob.data); bm.verts.index_update()
             # Keep every original face touching the expanded selection.
             remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts)]
@@ -1027,8 +1062,9 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
             for mat in ob.data.materials: newmesh.materials.append(mat)
             bm.to_mesh(newmesh)
-            attr=newmesh.attributes.get('.sculpt_mask')
-            if attr: newmesh.attributes.remove(attr)
+            for name in ('.sculpt_mask','mrs_outline_band'):
+                attr=newmesh.attributes.get(name)
+                if attr: newmesh.attributes.remove(attr)
             newmesh.update()
             newob=bpy.data.objects.new(ob.name+'_Extract',newmesh)
             c.collection.objects.link(newob); newob.matrix_world=ob.matrix_world.copy()
@@ -1373,8 +1409,10 @@ class MRS_PT_panel(bpy.types.Panel):
             box.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
             box.label(text=tr('Use standard Sculpt Mask brush','標準マスクブラシで手動調整'))
             box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
-            box.prop(s,'extract_overlap_steps',text=tr('Extraction overlap rings','抽出時の重複幅（段数）'))
-            box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','③ マスクされていない面を抽出'))
+            box.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
+            box.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
+            box.operator('mrs.extract_mask',text=tr('Extract masked surface','マスク部分を抽出')).masked=True
+            box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','非マスク部分を抽出')).masked=False
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
@@ -1434,7 +1472,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_native_mask_adjust,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     global _mask_draw
     _mask_draw=None
