@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,15,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,16,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -20,6 +20,11 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
     extract_overlap_steps: IntProperty(default=3,min=0,max=100,description='Symmetric mask outline rings; invariant under inversion')
+    hole_match: FloatProperty(default=.5,min=.000001,precision=4)
+    hole_margin: FloatProperty(default=1,min=0,precision=4)
+    hole_depth: FloatProperty(default=2,min=0,precision=4)
+    hole_limit_margin: BoolProperty(default=True)
+    hole_limit_depth: BoolProperty(default=True)
     limit_depth: BoolProperty(default=True)
     max_depth: FloatProperty(default=5,min=0,precision=4)
     limit_lateral: BoolProperty(default=True)
@@ -959,21 +964,14 @@ class MRS_OT_overlap_mask(bpy.types.Operator):
             tree=BVHTree.FromPolygons(verts,tris,all_triangles=True)
             values=np.zeros(len(ob.data.vertices),dtype=np.float32)
             tol=s.overlap_distance
-            allowed=np.ones(len(values),dtype=bool)
             for v in ob.data.vertices:
-                p=ob.matrix_world@v.co
-                hit,normal,index,distance=tree.find_nearest(p)
-                if hit is None:
-                    allowed[v.index]=False; continue
-                delta=p-hit
-                depth=abs(delta.dot(normal))
-                lateral=(delta-normal*delta.dot(normal)).length
-                if distance<=tol: values[v.index]=1
-                if (s.limit_depth and depth>s.max_depth) or (s.limit_lateral and lateral>s.max_lateral):
-                    allowed[v.index]=False
+                hit,normal,index,distance=tree.find_nearest(ob.matrix_world@v.co,tol)
+                if hit is not None and distance<=tol: values[v.index]=1
             mesh=ob.data
-            clip_attribute(mesh,'mrs_distance_allowed','POINT',allowed)
-            values[~allowed]=1
+            for name in ('mrs_distance_allowed','mrs_hole_input'):
+                attr=mesh.attributes.get(name)
+                if attr: mesh.attributes.remove(attr)
+            ob['mrs_hole_mode']=False
             if mesh.attributes.get('mrs_backup.hide_vert') or mesh.attributes.get('mrs_backup.hide_poly'): clip_restore(ob)
             _mask_sessions.pop(ob.as_pointer(),None)
             ob['mrs_clip_on']=False
@@ -988,6 +986,117 @@ class MRS_OT_overlap_mask(bpy.types.Operator):
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
             if ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
+
+
+class MRS_OT_select_reference(bpy.types.Operator):
+    bl_idname='mrs.select_reference'
+    bl_label='Select entire reference mesh'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ref=c.scene.mrs.projection_source
+        if not ref or ref.type!='MESH' or ref.mode!='OBJECT':
+            self.report({'ERROR'},'参照メッシュを指定してください'); return {'CANCELLED'}
+        for seq in (ref.data.vertices,ref.data.edges,ref.data.polygons):
+            seq.foreach_set('select',np.ones(len(seq),dtype=bool))
+        ref.data.update()
+        self.report({'INFO'},f'参照メッシュ全選択: {len(ref.data.polygons)} faces')
+        return {'FINISHED'}
+
+class MRS_OT_hole_limit(bpy.types.Operator):
+    bl_idname='mrs.hole_limit'
+    bl_label='Limit mask using reference hole boundaries'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        import bmesh
+        s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
+        if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'別々の参照・作業メッシュを指定しDyntopoを解除してください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mesh=ob.data
+            mask=mesh.attributes.get('.sculpt_mask')
+            if not mask: raise ValueError('先に投影マスクを生成し反転してください')
+            loops=boundary_loops(ref.data)
+            if not loops: raise ValueError('閉じた境界がありません')
+            n=len(mesh.vertices)
+            if not n: raise ValueError('作業メッシュに頂点がありません')
+            original=np.empty(n,dtype=np.float32)
+            saved=mesh.attributes.get('mrs_hole_input')
+            (saved if saved else mask).data.foreach_get('value',original)
+            coords=np.array([tuple(ob.matrix_world@v.co) for v in mesh.vertices],dtype=np.float64)
+            edges=np.empty(len(mesh.edges)*2,dtype=np.int32); mesh.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
+            mesh.calc_loop_triangles()
+            tris=[tuple(t.vertices) for t in mesh.loop_triangles]
+            if not tris: raise ValueError('作業メッシュに面がありません')
+            tree=BVHTree.FromPolygons([Vector(p) for p in coords],tris,all_triangles=True)
+            result=np.zeros(n,dtype=bool); matched=0
+            for loop in loops:
+                rim=np.array([tuple(ref.matrix_world@ref.data.vertices[i].co) for i in loop])
+                center=rim.mean(axis=0)
+                _,sing,axes=np.linalg.svd(rim-center,full_matrices=False)
+                if len(sing)<3 or sing[1]<1e-10: continue
+                xy=(rim-center)@axes[:2].T
+                q=(coords-center)@axes[:2].T
+                z=(coords-center)@axes[2]
+                margin=s.hole_margin if s.hole_limit_margin else 0.0
+                lo=xy.min(axis=0)-margin; hi=xy.max(axis=0)+margin
+                if not s.hole_limit_margin:
+                    lo=np.array([-np.inf,-np.inf]); hi=-lo
+                ids=np.flatnonzero(np.all((q>=lo)&(q<=hi),axis=1))
+                if not len(ids): continue
+                p=q[ids]; inside=np.zeros(len(ids),dtype=bool); d2=np.full(len(ids),np.inf)
+                for j in range(len(xy)):
+                    a=xy[j]; b=xy[(j+1)%len(xy)]; ab=b-a
+                    if abs(ab[1])>1e-12:
+                        inside ^= ((a[1]>p[:,1])!=(b[1]>p[:,1])) & (p[:,0] < a[0]+(p[:,1]-a[1])*ab[0]/ab[1])
+                    t=np.clip(((p-a)@ab)/max(float(ab@ab),1e-20),0,1)
+                    d2=np.minimum(d2,np.sum((p-a-t[:,None]*ab)**2,axis=1))
+                # Inside uses the inverted mask; rim allowance restores overlap.
+                near=d2<=margin*margin if s.hole_limit_margin else np.ones(len(ids),dtype=bool)
+                ok=(inside & (original[ids]>=.5)) | near
+                if s.hole_limit_depth:
+                    rz=(rim-center)@axes[2]
+                    ok &= (z[ids]>=rz.min()-s.hole_depth)&(z[ids]<=rz.max()+s.hole_depth)
+                candidate=np.zeros(n,dtype=bool); candidate[ids[ok]]=True
+                seeds=[]
+                for pt in rim:
+                    hit,normal,index,dist=tree.find_nearest(Vector(pt),s.hole_match)
+                    if hit is not None:
+                        seeds.extend(i for i in tris[index] if candidate[i])
+                if not seeds: continue
+                # Keep the connected candidate component with most rim support.
+                e=edges[candidate[edges[:,0]]&candidate[edges[:,1]]]
+                adj={}
+                for x,y in e:
+                    adj.setdefault(int(x),[]).append(int(y)); adj.setdefault(int(y),[]).append(int(x))
+                seen=set(); best=[]; score=-1
+                from collections import Counter
+                votes=Counter(seeds)
+                for seed in votes:
+                    if seed in seen: continue
+                    stack=[seed]; seen.add(seed); component=[]; support=0
+                    while stack:
+                        v=stack.pop(); component.append(v); support+=votes.get(v,0)
+                        for w in adj.get(v,()):
+                            if w not in seen: seen.add(w); stack.append(w)
+                    if support>score: best=component; score=support
+                result[best]=True; matched+=1
+            if not result.any(): raise ValueError('対応面がありません。境界対応距離・余白・奥行きを調整してください')
+            if not saved:
+                saved=mesh.attributes.new('mrs_hole_input','FLOAT','POINT'); saved.data.foreach_set('value',original)
+            mask.data.foreach_set('value',result.astype(np.float32))
+            ob['mrs_hole_mode']=True
+            attr=mesh.attributes.get('mrs_distance_allowed')
+            if attr: mesh.attributes.remove(attr)
+            mesh.update(); ob.update_tag()
+            self.report({'INFO'},f'対応境界 {matched}/{len(loops)} / マスク頂点 {int(result.sum())}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
             if c.area: c.area.tag_redraw()
 
 class MRS_OT_native_mask_adjust(bpy.types.Operator):
@@ -1032,7 +1141,7 @@ class MRS_OT_outline_mask(bpy.types.Operator):
             mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
             if not mask: raise ValueError('先にマスクを作成してください')
             values=np.empty(len(mesh.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
-            band=mask_outline_band(mesh,values,c.scene.mrs.extract_overlap_steps)
+            band=mask_outline_band(mesh,values,(0 if ob.get('mrs_hole_mode') else c.scene.mrs.extract_overlap_steps))
             if not band.any(): raise ValueError('マスク境界がありません。輪郭幅を1以上にしてください')
             # Store separately so native inversion never changes the shared band.
             clip_attribute(mesh,'mrs_outline_band','POINT',band)
@@ -1118,7 +1227,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
             for mat in ob.data.materials: newmesh.materials.append(mat)
             bm.to_mesh(newmesh)
-            for name in ('.sculpt_mask','mrs_outline_band','mrs_distance_allowed'):
+            for name in ('.sculpt_mask','mrs_outline_band','mrs_distance_allowed','mrs_hole_input'):
                 attr=newmesh.attributes.get(name)
                 if attr: newmesh.attributes.remove(attr)
             newmesh.update()
@@ -1456,12 +1565,17 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
             box.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
-            box.prop(s,'overlap_distance',text=tr('Overlap tolerance','重複判定距離'))
-            box.prop(s,'limit_depth',text=tr('Limit depth','深さ制限'))
-            if s.limit_depth: box.prop(s,'max_depth',text=tr('Maximum depth','最大深さ'))
-            box.prop(s,'limit_lateral',text=tr('Limit lateral distance','横方向制限'))
-            if s.limit_lateral: box.prop(s,'max_lateral',text=tr('Maximum lateral distance','最大横方向距離'))
-            box.operator('mrs.overlap_mask',text=tr('Protect overlap','① 重複部分を保護マスク'))
+            box.operator('mrs.select_reference',text=tr('Select reference','① 参照メッシュを全選択'))
+            box.prop(s,'overlap_distance',text=tr('Overlap tolerance','投影許容距離'))
+            box.operator('mrs.overlap_mask',text=tr('Project mask','② 選択範囲を投影・マスク'))
+            box.operator('mrs.native_mask_adjust',text=tr('Invert mask','③ マスク反転')).action='INVERT'
+            box.operator('mrs.projection_boundary',text=tr('Detect boundaries','④ 非多様体境界を取得'))
+            box.prop(s,'hole_match',text=tr('Boundary match distance','境界対応距離'))
+            box.prop(s,'hole_limit_margin',text=tr('Limit margin','横幅制限'))
+            if s.hole_limit_margin: box.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
+            box.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
+            if s.hole_limit_depth: box.prop(s,'hole_depth',text=tr('Depth','奥行き'))
+            box.operator('mrs.hole_limit',text=tr('Limit to holes','⑤ 境界基準でマスクを限定'))
             box.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
             row=box.row(align=True)
             row.operator('mrs.native_mask_adjust',text=tr('Grow mask','② 保護範囲拡大')).action='GROW'
@@ -1472,10 +1586,10 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
             box.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
             row=box.row(align=True)
-            row.operator('mrs.review_mask',text=tr('Review masked','マスク側確認')).action='MASKED'
+            row.operator('mrs.review_mask',text=tr('Review masked','⑥ マスク側のみ表示')).action='MASKED'
             row.operator('mrs.review_mask',text=tr('Review unmasked','非マスク側確認')).action='UNMASKED'
             box.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
-            box.operator('mrs.extract_mask',text=tr('Extract masked surface','マスク部分を抽出')).masked=True
+            box.operator('mrs.extract_mask',text=tr('Extract masked surface','⑦ マスク部分を抽出')).masked=True
             box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','非マスク部分を抽出')).masked=False
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
@@ -1536,7 +1650,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     global _mask_draw
     _mask_draw=None
