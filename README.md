@@ -71,3 +71,10 @@ Set Projection margin (px) before projecting: positive expands, negative erodes,
 パネル上部の Language / 言語 で日本語（初期値）とEnglishを切り替えます。設定値と計算処理は共通です。日本語表示はパネル・設定名・選択肢・操作ボタンに対応します。内部エラーや一部ツールチップは英語のままです。
 
 Switch the panel language at the top. Japanese is the default. Existing settings and algorithms are shared. Internal errors and some tooltips remain English. Blender runtime testing pending.
+
+
+## v0.4.3 — 穴の一括投影 / Automatic boundary projection
+
+ZEISSを参照に指定し、CTをスカルプトモードにして投影ボタンを押します。閉じた境界ループを自動検出し、現在の視点からCTの最前面へ一括投影します。編集モードでの境界選択は不要です。内部的に一時的にオブジェクトモードに切り替えてマスクを書き込み、スカルプトモードへ戻ります。外周や裏側のZEISS境界も閉ループなら候補になります。非閉鎖・分岐境界は除外します。実機未検証。
+
+Set ZEISS reference, enter CT Sculpt Mode and project. All closed reference boundary loops in view are candidates; no manual edge selection. Temporarily switches to Object Mode to write the mask, then returns to Sculpt Mode. Outer rims and rear reference loops may also be included. Runtime untested.
