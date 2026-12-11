@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,6,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -16,6 +16,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_bridge: BoolProperty(default=False)
     show_recon: BoolProperty(default=False)
     show_projection: BoolProperty(default=False)
+    show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
@@ -297,23 +298,58 @@ class MRS_OT_projection_clear(bpy.types.Operator):
     def execute(self,c):
         clear_projection_preview(); c.area.tag_redraw(); return {'FINISHED'}
 
+def boundary_loops(mesh):
+    ids=np.empty(len(mesh.loops),dtype=np.int32)
+    mesh.loops.foreach_get('edge_index',ids)
+    counts=np.bincount(ids,minlength=len(mesh.edges))
+    edges=np.empty(len(mesh.edges)*2,dtype=np.int32)
+    mesh.edges.foreach_get('vertices',edges)
+    adj={}
+    for x,y in edges.reshape(-1,2)[counts==1]:
+        x=int(x); y=int(y)
+        adj.setdefault(x,[]).append(y); adj.setdefault(y,[]).append(x)
+    remaining=set(adj); loops=[]
+    while remaining:
+        start=remaining.pop(); component={start}; stack=[start]
+        while stack:
+            for v in adj[stack.pop()]:
+                if v in remaining:
+                    remaining.remove(v); component.add(v); stack.append(v)
+        if len(component)<3 or any(len(adj[v])!=2 for v in component): continue
+        loop=[start]; seen={start}; prev=None; cur=start
+        while True:
+            nxt=next(v for v in adj[cur] if v!=prev)
+            if nxt in seen: break
+            loop.append(nxt); seen.add(nxt); prev,cur=cur,nxt
+        if nxt==start and len(loop)==len(component): loops.append(loop)
+    return loops
+
 class MRS_OT_projection_boundary(bpy.types.Operator):
     bl_idname='mrs.projection_boundary'
-    bl_label='Select non-manifold boundaries / 非多様体境界を選択'
-    bl_options={'REGISTER','UNDO'}
+    bl_label='Detect boundaries / 穴の境界を検出'
     def execute(self,c):
         ref=c.scene.mrs.projection_source
-        if not ref or ref.type!='MESH' or ref.name not in c.view_layer.objects or not ref.visible_get():
-            self.report({'ERROR'},'Choose a visible source mesh / 表示中の投影元を指定してください'); return {'CANCELLED'}
+        if not ref or ref.type!='MESH' or ref.mode!='OBJECT':
+            self.report({'ERROR'},'投影元をオブジェクトモードにしてください / Source must be in Object Mode'); return {'CANCELLED'}
         clear_projection_preview()
-        if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
-        for ob in c.selected_objects: ob.select_set(False)
-        ref.select_set(True); c.view_layer.objects.active=ref
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_mode(type='EDGE')
-        bpy.ops.mesh.select_all(action='DESELECT')
-        bpy.ops.mesh.select_non_manifold(extend=False,use_wire=False,use_boundary=True,use_multi_face=False,use_non_contiguous=False,use_verts=False)
-        bpy.ops.object.mode_set(mode='OBJECT')
+        loops=boundary_loops(ref.data)
+        if not loops:
+            self.report({'WARNING'},'閉じた境界がありません / No closed boundaries'); return {'CANCELLED'}
+        lines=[]
+        for loop in loops:
+            for x,y in zip(loop,loop[1:]+loop[:1]):
+                lines.extend([ref.matrix_world@ref.data.vertices[x].co,ref.matrix_world@ref.data.vertices[y].co])
+        area=c.area
+        def draw():
+            if bpy.context.area!=area: return
+            sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
+            sh.uniform_float('color',(1,.35,.05,1))
+            gpu.state.depth_test_set('LESS_EQUAL')
+            try: batch_for_shader(sh,'LINES',{'pos':lines}).draw(sh)
+            finally: gpu.state.depth_test_set('NONE')
+        projection_preview['handle']=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_VIEW')
+        area.tag_redraw()
+        self.report({'INFO'},f'閉じた境界 / Closed boundaries: {len(loops)}')
         return {'FINISHED'}
 
 class MRS_OT_project_hole(bpy.types.Operator):
@@ -325,42 +361,26 @@ class MRS_OT_project_hole(bpy.types.Operator):
         import bmesh
         from mathutils.geometry import intersect_point_tri_2d, tessellate_polygon
         ct=c.scene.mrs.projection_target; ref=c.scene.mrs.projection_source
-        if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode not in {'OBJECT','EDIT'}:
+        if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
             self.report({'ERROR'},'異なる投影元・投影先メッシュを指定し、編集モードを終了してください / Choose distinct source and target meshes'); return {'CANCELLED'}
+        if ct.mode=='SCULPT' and ct.use_dynamic_topology_sculpting:
+            self.report({'ERROR'},'ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
         if ct.data.users>1:
             self.report({'ERROR'},'Target must have single-user mesh data'); return {'CANCELLED'}
         if ct.name not in c.view_layer.objects or not ct.visible_get():
             self.report({'ERROR'},'Target must be visible / 投影先を表示してください'); return {'CANCELLED'}
-        if c.object and c.object.mode=='EDIT': bpy.ops.object.mode_set(mode='OBJECT')
-        bm=bmesh.new()
+        if c.object and c.object.mode=='EDIT':
+            self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
         try:
-            bm.from_mesh(ref.data)
-            edges=[e for e in bm.edges if e.is_boundary and e.select]
-            adj={}
-            for e in edges:
-                x,y=e.verts; adj.setdefault(x,[]).append(y); adj.setdefault(y,[]).append(x)
             region=next(r for r in c.area.regions if r.type=='WINDOW')
             rv=c.space_data.region_3d
-            remaining=set(adj); loops=[]
-            while remaining:
-                start=remaining.pop(); component={start}; stack=[start]
-                while stack:
-                    for v in adj[stack.pop()]:
-                        if v in remaining:
-                            remaining.remove(v); component.add(v); stack.append(v)
-                if len(component)<3 or any(len(adj[v])!=2 for v in component): continue
-                loop=[start]; prev=None; cur=start
-                while True:
-                    nxt=next(v for v in adj[cur] if v!=prev)
-                    if nxt==start: break
-                    if nxt in loop: break
-                    loop.append(nxt); prev,cur=cur,nxt
-                if len(loop)!=len(component): continue
-                poly=[vu.location_3d_to_region_2d(region,rv,ref.matrix_world@v.co) for v in loop]
+            loops=[]
+            for loop in boundary_loops(ref.data):
+                poly=[vu.location_3d_to_region_2d(region,rv,ref.matrix_world@ref.data.vertices[v].co) for v in loop]
                 if any(q is None for q in poly): continue
                 if max(q.x for q in poly)<0 or min(q.x for q in poly)>region.width or max(q.y for q in poly)<0 or min(q.y for q in poly)>region.height: continue
                 loops.append(poly)
-            if not loops: raise ValueError('No selected closed boundary loops in view / 選択済みの閉じた穴の境界がありません')
+            if not loops: raise ValueError('No closed boundary loops in view / 表示範囲に閉じた穴の境界がありません')
             margin=c.scene.mrs.hole_margin
             bounds=[(min(q.x for q in poly)-max(0,margin),max(q.x for q in poly)+max(0,margin),min(q.y for q in poly)-max(0,margin),max(q.y for q in poly)+max(0,margin)) for poly in loops]
             def in_margin(p):
@@ -442,9 +462,81 @@ class MRS_OT_project_hole(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
-            bm.free()
             if locals().get('was_sculpt',False) and ct.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
 
+
+class MRS_OT_orient_mask(bpy.types.Operator):
+    bl_idname='mrs.orient_mask'
+    bl_label='Orient masked faces / 面の表裏をそろえる'
+    bl_options={'REGISTER','UNDO'}
+    def invoke(self,c,e):
+        ob=c.object
+        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'単独のメッシュを選択し、ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
+        if not ob.data.attributes.get('.sculpt_mask'):
+            self.report({'ERROR'},'先にマスク範囲を指定してください'); return {'CANCELLED'}
+        self.ob=ob; self.area=c.area
+        self.region=next(r for r in c.area.regions if r.type=='WINDOW')
+        self.rv=c.space_data.region_3d
+        self.area.header_text_set('表にしたい側からマスク内をクリック / Esc: cancel')
+        c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+    def modal(self,c,e):
+        if e.type=='ESC':
+            self.area.header_text_set(None); return {'CANCELLED'}
+        if e.type!='LEFTMOUSE' or e.value!='PRESS': return {'PASS_THROUGH'}
+        xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y)
+        if not (0<=xy[0]<self.region.width and 0<=xy[1]<self.region.height): return {'PASS_THROUGH'}
+        import bmesh
+        ob=self.ob; sculpt=ob.mode=='SCULPT'; bm=bmesh.new()
+        try:
+            if c.object!=ob: raise ValueError('対象メッシュが変更されました')
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mask=ob.data.attributes.get('.sculpt_mask')
+            values=np.empty(len(ob.data.vertices),dtype=np.float32)
+            mask.data.foreach_get('value',values)
+            bm.from_mesh(ob.data); bm.verts.index_update(); bm.faces.index_update(); bm.faces.ensure_lookup_table()
+            allowed={f for f in bm.faces if all(values[v.index]>=.5 for v in f.verts)}
+            if not allowed: raise ValueError('マスク内に完全に含まれる面がありません')
+            direction=vu.region_2d_to_vector_3d(self.region,self.rv,xy)
+            origin=vu.region_2d_to_origin_3d(self.region,self.rv,xy)
+            inv=ob.matrix_world.inverted()
+            tree=BVHTree.FromBMesh(bm)
+            hit,_,idx,_=tree.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
+            if idx is None or bm.faces[idx] not in allowed: raise ValueError('マスク内の面をクリックしてください')
+            seed=bm.faces[idx]; nm=inv.to_3x3().transposed()
+            sign=-1 if ob.matrix_world.to_3x3().determinant()<0 else 1
+            def flip_for_view(f):
+                return (nm@f.normal).dot(direction)*sign>0
+            remaining=set(allowed); flips=set()
+            while remaining:
+                root=seed if seed in remaining else max(remaining,key=lambda f:abs((nm@f.normal).dot(direction)))
+                state={root:flip_for_view(root)}; remaining.remove(root); stack=[root]
+                while stack:
+                    f=stack.pop()
+                    for edge in f.edges:
+                        if len(edge.link_faces)!=2: continue
+                        g=next(x for x in edge.link_faces if x!=f)
+                        if g not in allowed: continue
+                        lf=next(l for l in f.loops if l.edge==edge)
+                        lg=next(l for l in g.loops if l.edge==edge)
+                        wanted=state[f] != (lf.vert==lg.vert)
+                        if g in state:
+                            if state[g]!=wanted: raise ValueError('面の向きに矛盾があります。範囲を小さくしてください')
+                            continue
+                        if g not in remaining: continue
+                        state[g]=wanted; remaining.remove(g); stack.append(g)
+                flips.update(f for f,v in state.items() if v)
+            if flips:
+                bmesh.ops.reverse_faces(bm,faces=list(flips))
+                bm.normal_update(); bm.to_mesh(ob.data); ob.data.update()
+            self.report({'INFO'},f'反転した面 / Flipped faces: {len(flips)}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            bm.free()
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            self.area.header_text_set(None)
 
 class MRS_OT_debris(bpy.types.Operator):
     bl_idname='mrs.debris'
@@ -669,12 +761,16 @@ class MRS_PT_panel(bpy.types.Panel):
         box=section('projection','Mesh-to-mesh projection','別メッシュへの投影')
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
-            box.operator('mrs.projection_boundary',text=tr('Select non-manifold boundaries','非多様体境界を選択'))
+            box.operator('mrs.projection_boundary',text=tr('Detect hole boundaries','穴の境界を検出'))
             box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
             prop(box,'hole_margin')
             box.operator('mrs.project_hole',text=tr('Preview projection','投影範囲プレビュー')).preview_only=True
             box.operator('mrs.projection_clear',text=tr('Clear preview','プレビュー解除'))
             box.operator('mrs.project_hole',text=tr('Apply mask projection','マスク投影を確定')).preview_only=False
+        box=section('orientation','Face orientation','面の表裏をそろえる')
+        if box is not None:
+            box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
+            box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
         box=section('debris','Floating debris removal','浮遊ゴミの除去')
         if box is not None:
             box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
@@ -703,7 +799,7 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
