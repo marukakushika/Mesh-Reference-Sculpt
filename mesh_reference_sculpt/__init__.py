@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,10,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,10,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -612,7 +612,7 @@ class MRS_OT_clip(bpy.types.Operator):
     bl_idname='mrs.clip'
     bl_label='3D clipping region'
     bl_options={'REGISTER','UNDO'}
-    action: EnumProperty(items=[(k,k,'') for k in ('BUILD','ON','OFF','CLEAR')])
+    action: EnumProperty(items=[(k,k,'') for k in ('BUILD','ON','OFF','CLEAR','APPLY')])
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target; ref=s.projection_source
         if not ob or ob.type!='MESH' or ob!=c.object or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
@@ -669,24 +669,28 @@ class MRS_OT_clip(bpy.types.Operator):
                     allowed[ids]=True
                 if not allowed.any(): raise ValueError('クリッピング範囲が空です')
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
-            if ob.get('mrs_clip_on'): clip_restore(ob)
+            if mesh.attributes.get('mrs_backup.hide_vert') or mesh.attributes.get('mrs_backup.hide_poly'):
+                clip_restore(ob)
             if self.action=='BUILD':
                 clip_attribute(mesh,'mrs_clip_allowed','POINT',allowed)
-            if self.action=='CLEAR':
+                ob['mrs_clip_on']=True
+                self.report({'INFO'},f'許容頂点: {int(allowed.sum())} / {len(allowed)}')
+            elif self.action=='CLEAR':
                 attr=mesh.attributes.get('mrs_clip_allowed')
                 if attr: mesh.attributes.remove(attr)
-            if self.action in {'BUILD','ON'}:
+                ob['mrs_clip_on']=False
+            elif self.action=='ON':
                 if not mesh.attributes.get('mrs_clip_allowed'): raise ValueError('先に領域を生成してください')
-                allowed=clip_read(mesh,'mrs_clip_allowed',len(mesh.vertices))
-                oldv=clip_read(mesh,'.hide_vert',len(mesh.vertices)); oldf=clip_read(mesh,'.hide_poly',len(mesh.polygons))
-                lv=np.empty(len(mesh.loops),dtype=np.int32); mesh.loops.foreach_get('vertex_index',lv)
-                starts=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_start',starts)
-                face_ok=np.logical_and.reduceat(allowed[lv],starts) if len(starts) else np.zeros(0,dtype=bool)
-                clip_attribute(mesh,'mrs_backup.hide_vert','POINT',oldv)
-                clip_attribute(mesh,'mrs_backup.hide_poly','FACE',oldf)
-                clip_attribute(mesh,'.hide_vert','POINT',oldv|~allowed)
-                clip_attribute(mesh,'.hide_poly','FACE',oldf|~face_ok)
                 ob['mrs_clip_on']=True
+            elif self.action=='OFF':
+                ob['mrs_clip_on']=False
+            elif self.action=='APPLY':
+                if not mesh.attributes.get('mrs_clip_allowed'): raise ValueError('先に領域を生成してください')
+                mask=mesh.attributes.get('.sculpt_mask')
+                if mask:
+                    values=np.empty(len(mask.data),dtype=np.float32); mask.data.foreach_get('value',values)
+                    values[~clip_read(mesh,'mrs_clip_allowed',len(values))]=0
+                    mask.data.foreach_set('value',values)
             mesh.update(); ob.update_tag()
             return {'FINISHED'}
         except Exception as ex:
@@ -748,6 +752,8 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('マスクがありません')
             values=np.empty(len(ob.data.vertices),dtype=np.float32)
             mask.data.foreach_get('value',values)
+            if ob.get('mrs_clip_on') and ob.data.attributes.get('mrs_clip_allowed'):
+                values[~clip_read(ob.data,'mrs_clip_allowed',len(values))]=0
             bm.from_mesh(ob.data); bm.verts.index_update()
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if values[v.index]<.5],context='VERTS')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
@@ -1097,6 +1103,7 @@ class MRS_PT_panel(bpy.types.Panel):
             row=box.row(align=True)
             row.operator('mrs.clip',text='ON').action='ON'
             row.operator('mrs.clip',text='OFF').action='OFF'
+            box.operator('mrs.clip',text=tr('Apply clipping to mask','手塗りマスクを範囲内に制限')).action='APPLY'
             box.operator('mrs.clip',text=tr('Clear clipping region','クリッピング領域を解除')).action='CLEAR'
             box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
             box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク領域を別メッシュに抽出'))
