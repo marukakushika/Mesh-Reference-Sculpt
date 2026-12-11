@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,8 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
     debris_faces: IntProperty(name='Maximum faces',default=100,min=0)
     debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0)
@@ -201,7 +203,7 @@ class MRS_OT_reconstruct(bpy.types.Operator):
     def execute(self,c):
         ob=c.object; s=c.scene.mrs; ref=s.reference
         if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ref or ref==ob or ref.type!='MESH':
-            self.report({'ERROR'},'Select CT mesh in Object Mode and a separate reference'); return {'CANCELLED'}
+            self.report({'ERROR'},'Select target mesh in Object Mode and a separate reference'); return {'CANCELLED'}
         ids=[v.index for v in ob.data.vertices if v.select]
         if len(ids)<6:
             self.report({'ERROR'},'Select at least six CT vertices in Edit Mode, then return to Object Mode'); return {'CANCELLED'}
@@ -277,18 +279,53 @@ class MRS_OT_reconstruct(bpy.types.Operator):
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
 
+
+projection_preview={}
+def clear_projection_preview():
+    h=projection_preview.pop('handle',None)
+    if h is not None: bpy.types.SpaceView3D.draw_handler_remove(h,'WINDOW')
+
+class MRS_OT_projection_clear(bpy.types.Operator):
+    bl_idname='mrs.projection_clear'
+    bl_label='Clear preview / プレビュー解除'
+    def execute(self,c):
+        clear_projection_preview(); c.area.tag_redraw(); return {'FINISHED'}
+
+class MRS_OT_projection_boundary(bpy.types.Operator):
+    bl_idname='mrs.projection_boundary'
+    bl_label='Select non-manifold boundaries / 非多様体境界を選択'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        ref=c.scene.mrs.projection_source
+        if not ref or ref.type!='MESH' or ref.name not in c.view_layer.objects or not ref.visible_get():
+            self.report({'ERROR'},'Choose a visible source mesh / 表示中の投影元を指定してください'); return {'CANCELLED'}
+        clear_projection_preview()
+        if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+        for ob in c.selected_objects: ob.select_set(False)
+        ref.select_set(True); c.view_layer.objects.active=ref
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_mode(type='EDGE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bpy.ops.mesh.select_non_manifold(extend=False,use_wire=False,use_boundary=True,use_multi_face=False,use_non_contiguous=False,use_verts=False)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        return {'FINISHED'}
+
 class MRS_OT_project_hole(bpy.types.Operator):
     bl_idname='mrs.project_hole'
-    bl_label='Project ZEISS hole to CT'
+    bl_label='Project between meshes / 別メッシュ投影'
+    preview_only: BoolProperty(default=False)
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
         import bmesh
         from mathutils.geometry import intersect_point_tri_2d, tessellate_polygon
-        ct=c.object; ref=c.scene.mrs.reference
-        if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
-            self.report({'ERROR'},'CTをスカルプトモードで選択し、ZEISSを参照に指定してください'); return {'CANCELLED'}
+        ct=c.scene.mrs.projection_target; ref=c.scene.mrs.projection_source
+        if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode not in {'OBJECT','EDIT'}:
+            self.report({'ERROR'},'異なる投影元・投影先メッシュを指定し、編集モードを終了してください / Choose distinct source and target meshes'); return {'CANCELLED'}
         if ct.data.users>1:
-            self.report({'ERROR'},'CT must have single-user mesh data'); return {'CANCELLED'}
+            self.report({'ERROR'},'Target must have single-user mesh data'); return {'CANCELLED'}
+        if ct.name not in c.view_layer.objects or not ct.visible_get():
+            self.report({'ERROR'},'Target must be visible / 投影先を表示してください'); return {'CANCELLED'}
+        if c.object and c.object.mode=='EDIT': bpy.ops.object.mode_set(mode='OBJECT')
         bm=bmesh.new()
         try:
             bm.from_mesh(ref.data)
@@ -341,7 +378,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 return False
             pts=[ct.matrix_world@v.co for v in ct.data.vertices]
             faces=[list(f.vertices) for f in ct.data.polygons]
-            if not faces: raise ValueError('CT has no faces')
+            if not faces: raise ValueError('Target has no faces')
             tree=BVHTree.FromPolygons(pts,faces)
             selected=set()
             # Test each candidate vertex and face center against the first CT ray hit.
@@ -363,9 +400,28 @@ class MRS_OT_project_hole(bpy.types.Operator):
                     # Do not include hidden vertices even when a face center is visible.
                     for i in f.vertices:
                         if visible(pts[i]): selected.add(i)
-            if not selected: raise ValueError('No visible CT vertices inside hole; check view and alignment')
-            was_sculpt=ct.mode=='SCULPT'
-            if was_sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            if not selected: raise ValueError('No visible target vertices inside boundary / 投影範囲に頂点がありません')
+            if self.preview_only:
+                clear_projection_preview()
+                # Draw only the computed target vertices; do not modify masks.
+                points=[pts[i] for i in sorted(selected)]
+                area=c.area
+                def draw():
+                    if bpy.context.area!=area: return
+                    sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
+                    sh.uniform_float('color',(1,.35,.05,1))
+                    gpu.state.point_size_set(3); gpu.state.depth_test_set('LESS_EQUAL')
+                    try: batch_for_shader(sh,'POINTS',{'pos':points}).draw(sh)
+                    finally: gpu.state.point_size_set(1); gpu.state.depth_test_set('NONE')
+                projection_preview['handle']=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_VIEW')
+                area.tag_redraw()
+                self.report({'INFO'},f'Preview: {len(selected)} vertices / プレビュー')
+                return {'FINISHED'}
+            clear_projection_preview()
+            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            for ob in c.selected_objects: ob.select_set(False)
+            ct.select_set(True); c.view_layer.objects.active=ct
+            was_sculpt=True
             mask=ct.data.attributes.get('.sculpt_mask')
             if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'):
                 raise ValueError('Existing sculpt mask has incompatible type')
@@ -375,7 +431,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
             ct.data.vertices.foreach_set('select',[i in selected for i in range(len(pts))])
             ct.data.update()
             if was_sculpt: bpy.ops.object.mode_set(mode='SCULPT')
-            self.report({'INFO'},f'Projected hole to {len(selected)} visible CT vertices')
+            self.report({'INFO'},f'Projected mask to {len(selected)} visible target vertices')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -393,7 +449,7 @@ class MRS_OT_debris(bpy.types.Operator):
         import bmesh
         ob=c.object; s=c.scene.mrs
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob==s.reference or ob.data.users>1 or ob.data.shape_keys:
-            self.report({'ERROR'},'Select a single-user CT mesh without shape keys / CTを選択してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'Select a single-user target mesh without shape keys / 対象メッシュを選択してください'); return {'CANCELLED'}
         if ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting:
             self.report({'ERROR'},'Disable Dyntopo first / ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'; bm=bmesh.new()
@@ -552,7 +608,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -590,10 +646,14 @@ class MRS_PT_panel(bpy.types.Panel):
         box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
         for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
         box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
-        box=l.box(); box.label(text=tr('ZEISS Hole Projection','ZEISSの穴を投影'))
-        box.label(text=tr('Select non-manifold on ZEISS; then CT Sculpt Mode','ZEISSで非多様体を選択後、CTスカルプトモード'))
+        box=l.box(); box.label(text=tr('Mesh-to-mesh projection','別メッシュ投影'))
+        box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
+        box.operator('mrs.projection_boundary',text=tr('Select non-manifold boundaries','非多様体境界を選択'))
+        box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
         prop(box,'hole_margin')
-        box.operator('mrs.project_hole',text=tr('Project ZEISS hole to CT','CT最前面にマスク投影'))
+        box.operator('mrs.project_hole',text=tr('Preview projection','投影範囲プレビュー')).preview_only=True
+        box.operator('mrs.projection_clear',text=tr('Clear preview','プレビュー解除'))
+        box.operator('mrs.project_hole',text=tr('Apply mask projection','マスク投影を確定')).preview_only=False
         box=l.box(); box.label(text=tr('Floating debris removal','浮遊ゴミ除去'))
         box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
         if not s.debris_all:
@@ -621,10 +681,11 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
 def unregister():
+    clear_projection_preview()
     del bpy.types.Scene.mrs
     for cls in reversed(classes):bpy.utils.unregister_class(cls)
