@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,7 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    show_brush_settings: BoolProperty(default=False)
     show_brush: BoolProperty(default=True)
     show_bridge: BoolProperty(default=False)
     show_recon: BoolProperty(default=False)
@@ -613,7 +614,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.2',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.3',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -639,17 +640,26 @@ class MRS_PT_panel(bpy.types.Panel):
             return box.column() if opened else None
         box=section('brush','Reference Brush','参照ブラシ')
         if box is not None:
-            prop(box,'reference'); prop(box,'brush')
-            for k in ['radius','strength','reach','follow','preview']: prop(box,k)
-            if s.brush!='Offset' or s.normal=='Surface': prop(box,'surface')
-            if s.brush=='Offset': prop(box,'normal')
-            if s.brush=='Smooth': prop(box,'smooth')
-            if s.brush=='Extend':
-                prop(box,'extend'); prop(box,'depth')
-                if s.depth=='Fixed': prop(box,'fixed')
-            if s.surface=='Poisson' or s.extend=='ARAP': box.label(text=tr('Poisson / ARAP: not implemented','ポアソン・ARAP：未実装'),icon='INFO')
+            prop(box,'reference')
+            for pair in [('Smooth','Push'),('Extend','Offset')]:
+                row=box.row(align=True)
+                for kind in pair:
+                    op=row.operator('mrs.enum_choice',text=choices[kind] if ja else kind,depress=s.brush==kind)
+                    op.key='brush'; op.value=kind
+            box.operator('mrs.brush',text=tr('Start ','開始：')+(choices[s.brush] if ja else s.brush),icon='BRUSH_DATA')
+            row=box.row()
+            row.prop(s,'show_brush_settings',text=tr('Brush settings','ブラシの設定'),icon='TRIA_DOWN' if s.show_brush_settings else 'TRIA_RIGHT',emboss=False)
+            if s.show_brush_settings:
+                for k in ['radius','strength','reach','follow','preview']: prop(box,k)
+                if s.brush!='Offset' or s.normal=='Surface': prop(box,'surface')
+                if s.brush=='Offset': prop(box,'normal')
+                if s.brush=='Smooth': prop(box,'smooth')
+                if s.brush=='Extend':
+                    prop(box,'extend'); prop(box,'depth')
+                    if s.depth=='Fixed': prop(box,'fixed')
+                if (s.surface=='Poisson' and (s.brush!='Offset' or s.normal=='Surface')) or (s.brush=='Extend' and s.extend=='ARAP'):
+                    box.label(text=tr('Selected method is not implemented','選択した方法は未実装です'),icon='INFO')
             box.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
-            box.operator('mrs.brush',text=tr('Reference brush session','参照ブラシ開始'))
             box.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
