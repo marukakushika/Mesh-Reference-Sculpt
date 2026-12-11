@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -18,6 +18,8 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_projection: BoolProperty(default=False)
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
+    projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20)
+    projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5)
     projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5)
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
@@ -386,124 +388,95 @@ class MRS_OT_project_hole(bpy.types.Operator):
         if c.object and c.object.mode=='EDIT':
             self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
         try:
-            region=next(r for r in c.area.regions if r.type=='WINDOW')
-            rv=c.space_data.region_3d
-            loops=[]
-            for loop in boundary_loops(ref.data):
-                poly=[vu.location_3d_to_region_2d(region,rv,ref.matrix_world@ref.data.vertices[v].co) for v in loop]
-                if any(q is None for q in poly): continue
-                if max(q.x for q in poly)<0 or min(q.x for q in poly)>region.width or max(q.y for q in poly)<0 or min(q.y for q in poly)>region.height: continue
-                loops.append(poly)
-            if not loops: raise ValueError('No closed boundary loops in view / 表示範囲に閉じた穴の境界がありません')
-            margin=c.scene.mrs.hole_margin
-            # Rasterize polygon union using scanline intersections, then apply
-            # disk dilation/erosion for signed pixel margin.
-            pad=int(abs(margin))+2
-            w=region.width+2*pad; h=region.height+2*pad
-            raster=np.zeros((h,w),dtype=bool)
-            for poly in loops:
-                rows={}
-                for a,b in zip(poly,poly[1:]+poly[:1]):
-                    if a.y==b.y: continue
-                    if a.y>b.y: a,b=b,a
-                    lo=max(0,int(np.ceil(a.y+pad-.5)))
-                    hi=min(h,int(np.ceil(b.y+pad-.5)))
-                    for y in range(lo,hi):
-                        x=a.x+pad+(y+.5-pad-a.y)*(b.x-a.x)/(b.y-a.y)
-                        rows.setdefault(y,[]).append(x)
-                for y,xs in rows.items():
-                    xs.sort()
-                    for l,r in zip(xs[::2],xs[1::2]):
-                        raster[y,max(0,min(w,int(np.ceil(l-.5)))):max(0,min(w,int(np.ceil(r-.5))))]=True
-            if margin:
-                # Exact disk dilation/erosion via horizontal prefix sums.
-                src=raster if margin>0 else ~raster
-                radius=abs(margin); n=int(radius)
-                out=np.zeros_like(src)
-                prefix=np.pad(np.cumsum(src,axis=1,dtype=np.int32),((0,0),(1,0)))
-                x=np.arange(w)
-                for dy in range(-n,n+1):
-                    if abs(dy)>=h: continue
-                    dx=int(np.sqrt(max(0,radius*radius-dy*dy)))
-                    hits=prefix[:,np.minimum(w,x+dx+1)]>prefix[:,np.maximum(0,x-dx)]
-                    if dy>=0: out[dy:] |= hits[:h-dy]
-                    else: out[:h+dy] |= hits[-dy:]
-                raster=out if margin>0 else ~out
-            mesh=ct.data
-            if not len(mesh.polygons): raise ValueError('Target has no faces')
-            coords=np.empty(len(mesh.vertices)*3,dtype=np.float32)
-            mesh.vertices.foreach_get('co',coords); coords=coords.reshape(-1,3)
-            world=np.asarray(ct.matrix_world,dtype=np.float64)
-            matrix=np.asarray(rv.perspective_matrix,dtype=np.float64)@world
-            candidates=[]
-            for start in range(0,len(coords),250000):
-                v=coords[start:start+250000]
-                clip=v@matrix[:,:3].T+matrix[:,3]
-                valid=clip[:,3]>1e-10
-                ids=np.flatnonzero(valid)
-                ndc=clip[ids,:3]/clip[ids,3,None]
-                x=np.floor((ndc[:,0]+1)*region.width/2+pad).astype(np.int64)
-                y=np.floor((ndc[:,1]+1)*region.height/2+pad).astype(np.int64)
-                inside=(x>=pad)&(x<pad+region.width)&(y>=pad)&(y<pad+region.height)
-                ids=ids[inside]; x=x[inside]; y=y[inside]
-                candidates.extend((start+ids[raster[y,x]]).tolist())
-            # Rasterize target triangles into a GPU depth buffer, without
-            # backface culling. Compare candidate vertex depths to nearby pixels.
-            selected=[]
-            if candidates:
-                from gpu.types import GPUOffScreen
-                from mathutils import Matrix
-                mesh.calc_loop_triangles()
-                tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
-                mesh.loop_triangles.foreach_get('vertices',tris)
-                width,height=region.width,region.height
-                off=gpu.types.GPUOffScreen(width,height)
-                try:
-                    with off.bind():
-                        fb=gpu.state.active_framebuffer_get()
-                        fb.clear(color=(0,0,0,0),depth=1.0)
-                        gpu.state.depth_test_set('LESS_EQUAL')
-                        gpu.state.depth_mask_set(True)
-                        gpu.state.face_culling_set('NONE')
-                        try:
-                            with gpu.matrix.push_pop():
-                                with gpu.matrix.push_pop_projection():
-                                    gpu.matrix.load_matrix(Matrix.Identity(4))
-                                    gpu.matrix.load_projection_matrix(Matrix(matrix.tolist()))
-                                    sh=gpu.shader.from_builtin('UNIFORM_COLOR')
-                                    batch=batch_for_shader(sh,'TRIS',{'pos':coords},indices=tris.reshape(-1,3))
-                                    sh.bind(); sh.uniform_float('color',(1,1,1,1)); batch.draw(sh)
-                            buf=fb.read_depth(0,0,width,height)
-                            buf.dimensions=width*height
-                            depth=np.array(buf,dtype=np.float32).reshape(height,width)
-                        finally:
-                            gpu.state.depth_mask_set(False)
-                            gpu.state.depth_test_set('NONE')
-                finally:
-                    off.free()
-                # Compare in view-space units, not nonlinear depth-buffer units.
-                proj=np.asarray(rv.window_matrix,dtype=np.float64)
-                invproj=np.linalg.inv(proj)
-                def view_z(z):
-                    q=z*2-1
-                    return (invproj[2,2]*q+invproj[2,3])/(invproj[3,2]*q+invproj[3,3])
-                tolerance=c.scene.mrs.projection_depth
-                for start in range(0,len(candidates),250000):
-                    ids=np.asarray(candidates[start:start+250000],dtype=np.int64)
-                    clip=coords[ids]@matrix[:,:3].T+matrix[:,3]
-                    ndc=clip[:,:3]/clip[:,3,None]
-                    x=np.clip(np.floor((ndc[:,0]+1)*width/2).astype(int),0,width-1)
-                    y=np.clip(np.floor((ndc[:,1]+1)*height/2).astype(int),0,height-1)
-                    z=view_z((ndc[:,2]+1)/2)
-                    best=np.full(len(ids),np.inf)
-                    for dy in (-1,0,1):
-                        for dx in (-1,0,1):
-                            d=depth[np.clip(y+dy,0,height-1),np.clip(x+dx,0,width-1)]
-                            delta=np.where(d<1,np.abs(view_z(d)-z),np.inf)
-                            best=np.minimum(best,delta)
-                    selected.extend(ids[best<=tolerance].tolist())
-            if not selected:
-                raise ValueError(f'投影結果が空です: 境界 {len(loops)} / 範囲内頂点 {len(candidates)} / 深度通過 0。既存マスクは保持しました')
+            # Work in a local surface frame, independent of the camera.
+            loops=boundary_loops(ref.data)
+            if not loops: raise ValueError('閉じた穴の境界がありません')
+            def world_coords(ob):
+                a=np.empty(len(ob.data.vertices)*3,dtype=np.float32)
+                ob.data.vertices.foreach_get('co',a)
+                m=np.asarray(ob.matrix_world,dtype=np.float64)
+                return a.reshape(-1,3)@m[:3,:3].T+m[:3,3]
+            rp=world_coords(ref); tp=world_coords(ct); mesh=ct.data
+            if not len(mesh.polygons): raise ValueError('投影先に面がありません')
+            rim=set(v for loop in loops for v in loop)
+            incident={v:[] for v in rim}
+            for f in ref.data.polygons:
+                vs=tuple(f.vertices)
+                for v in vs:
+                    if v in incident: incident[v].append(vs)
+            mesh.calc_loop_triangles()
+            tri=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
+            mesh.loop_triangles.foreach_get('vertices',tri); tri=tri.reshape(-1,3)
+            tree=BVHTree.FromPolygons(tp.tolist(),tri.tolist(),all_triangles=True)
+            selected=set(); skipped=0
+            reach=c.scene.mrs.projection_search
+            margin=c.scene.mrs.projection_margin_world
+            for loop in loops:
+                ring=rp[loop]; origin=ring.mean(0)
+                faces=set(f for v in loop for f in incident[v])
+                normals=[]; samples=set(loop)
+                for f in faces:
+                    samples.update(f)
+                    n=np.cross(rp[f[1]]-rp[f[0]],rp[f[2]]-rp[f[0]])
+                    if np.linalg.norm(n)>1e-12: normals.append(unit(n))
+                if not normals: skipped+=1; continue
+                ns=np.asarray(normals)
+                # Align inconsistent winding to the dominant normal axis.
+                _,_,axes=np.linalg.svd(ns,full_matrices=False)
+                axis=axes[0]; ns=ns*np.where(ns@axis>=0,1,-1)[:,None]
+                pts=rp[sorted(samples)]
+                if len(pts)<6: skipped+=1; continue
+                sf=Surface(pts,ns,origin,'Quadratic')
+                poly=(ring-origin)@sf.b.T; poly=poly[:,:2]
+                q=(tp-origin)@sf.b.T
+                ids=np.flatnonzero(np.all(q[:,:2]>=poly.min(0)-abs(margin),axis=1)&np.all(q[:,:2]<=poly.max(0)+abs(margin),axis=1))
+                if not len(ids): skipped+=1; continue
+                xy=q[ids,:2]; inside=np.zeros(len(ids),dtype=bool); dist=np.full(len(ids),np.inf)
+                for a,b in zip(poly,np.roll(poly,-1,axis=0)):
+                    if abs(b[1]-a[1])>1e-15:
+                        inside ^= ((a[1]>xy[:,1])!=(b[1]>xy[:,1])) & (xy[:,0]<(b[0]-a[0])*(xy[:,1]-a[1])/(b[1]-a[1])+a[0])
+                    if margin:
+                        ab=b-a; t=np.clip((xy-a)@ab/max(ab@ab,1e-20),0,1)
+                        dist=np.minimum(dist,np.linalg.norm(xy-a-t[:,None]*ab,axis=1))
+                if margin>0: inside |= dist<=margin
+                elif margin<0: inside &= dist>=-margin
+                ids=ids[inside]
+                if not len(ids): skipped+=1; continue
+                base=sf.project(tp[ids]); normal=sf.normals(base)
+                residual=np.linalg.norm(tp[ids]-base,axis=1)
+                # Seed one connected sheet using the closest compatible triangle.
+                seed=None; best=float('inf')
+                for k in np.argsort(residual)[:min(128,len(ids))]:
+                    if residual[k]>reach: break
+                    p=Vector(base[k]); n=Vector(normal[k])
+                    for sign in (-1,1):
+                        hit,hn,fi,d=tree.ray_cast(p,n*sign,reach)
+                        if hit is not None and abs(hn.dot(n))>=.35 and d<best:
+                            seed=fi; best=d
+                if seed is None: skipped+=1; continue
+                # Face-connected flood constrained to footprint, distance and
+                # unsigned normal alignment; do not jump to disconnected layers.
+                eligible=np.zeros(len(tp),dtype=bool); eligible[ids[residual<=reach]]=True
+                candidate_faces=np.flatnonzero(np.any(eligible[tri],axis=1))
+                edge_map={}; allowed=set()
+                for fi in candidate_faces:
+                    t=tri[fi]; p=tp[t]; n=np.cross(p[1]-p[0],p[2]-p[0])
+                    if np.linalg.norm(n)<1e-15: continue
+                    center=p.mean(0)[None,:]; sn=sf.normals(center)[0]
+                    if abs(unit(n)@sn)<.35: continue
+                    if np.linalg.norm(center-sf.project(center))>reach: continue
+                    allowed.add(int(fi))
+                    for x,y in zip(t,np.roll(t,-1)): edge_map.setdefault(tuple(sorted((int(x),int(y)))),[]).append(int(fi))
+                if seed not in allowed: skipped+=1; continue
+                seen={seed}; stack=[seed]
+                while stack:
+                    f=stack.pop(); t=tri[f]
+                    selected.update(int(v) for v in t if eligible[v])
+                    for x,y in zip(t,np.roll(t,-1)):
+                        for g in edge_map.get(tuple(sorted((int(x),int(y)))),[]):
+                            if g not in seen: seen.add(g); stack.append(g)
+            selected=sorted(selected)
+            if not selected: raise ValueError(f'投影結果が空です: 境界 {len(loops)} / スキップ {skipped}。探索距離を確認してください。既存マスクは保持しました')
             clear_projection_preview()
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             for ob in c.selected_objects: ob.select_set(False)
@@ -809,7 +782,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -870,8 +843,8 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
             box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
-            prop(box,'hole_margin')
-            box.prop(s,'projection_depth',text=tr('Depth tolerance','深度許容幅'))
+            box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
+            box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
             box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
             box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
