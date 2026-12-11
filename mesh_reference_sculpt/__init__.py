@@ -66,7 +66,7 @@ class MRS_OT_brush(bpy.types.Operator):
         if attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
         self.rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices]); nm=ref.matrix_world.to_3x3().inverted().transposed(); self.rn=np.array([tuple((nm@v.normal).normalized()) for v in ref.data.vertices]); self.rtree=KDTree(len(self.rp))
         for i,p in enumerate(self.rp): self.rtree.insert(p,i)
-        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW'); c.window_manager.modal_handler_add(self); self.area.header_text_set('Reference Sculpt: drag LMB | Ctrl reverse | Enter finish | Esc cancel'); return {'RUNNING_MODAL'}
+        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.undo_stack=[]; self.redo_stack=[]; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW'); c.window_manager.modal_handler_add(self); self.area.header_text_set('Reference Sculpt: drag LMB | Ctrl reverse | Ctrl+Z undo | Ctrl+Shift+Z redo | Enter finish | Esc cancel'); return {'RUNNING_MODAL'}
     def rebuild(self):
         self.bvh=BVHTree.FromPolygons(self.p.tolist(),[list(f.vertices) for f in self.ob.data.polygons]); self.tree=KDTree(len(self.p))
         for i,p in enumerate(self.p): self.tree.insert(p,i)
@@ -151,15 +151,36 @@ class MRS_OT_brush(bpy.types.Operator):
     def finish(self,c,cancel=False):
         if cancel:self.p=self.orig; self.write()
         bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); self.area.header_text_set(None); self.area.tag_redraw(); return {'CANCELLED'} if cancel else {'FINISHED'}
+    def record_stroke(self):
+        ids=self.ids.copy()
+        before=self.base[ids].copy(); after=self.p[ids].copy()
+        if np.array_equal(before,after): return
+        self.undo_stack.append((ids,before,after)); self.redo_stack.clear()
+        # Bound history memory, keeping at least the newest stroke.
+        while len(self.undo_stack)>1 and (len(self.undo_stack)>50 or sum(sum(a.nbytes for a in item) for item in self.undo_stack)>128*1024*1024):
+            self.undo_stack.pop(0)
+    def history_step(self,redo=False):
+        if self.drag:
+            self.p[self.ids]=self.base[self.ids]; self.drag=False
+            self.write(); self.rebuild()
+            if not redo: return
+        source=self.redo_stack if redo else self.undo_stack
+        dest=self.undo_stack if redo else self.redo_stack
+        if not source: return
+        item=source.pop(); ids,before,after=item
+        self.p[ids]=after if redo else before
+        dest.append(item); self.surface=None; self.write(); self.rebuild()
     def modal(self,c,e):
         try:
+            if e.type=='Z' and e.ctrl and e.value=='PRESS':
+                self.history_step(e.shift); return {'RUNNING_MODAL'}
             if e.type=='ESC':return self.finish(c,True)
             if e.type in {'RET','NUMPAD_ENTER'} and e.value=='PRESS':return self.finish(c)
             if e.type=='LEFTMOUSE' and e.value=='PRESS':
                 if not (self.region.x<=e.mouse_x<self.region.x+self.region.width and self.region.y<=e.mouse_y<self.region.y+self.region.height):return {'RUNNING_MODAL'}
                 self.drag=self.begin(e); return {'RUNNING_MODAL'}
             if e.type=='LEFTMOUSE' and e.value=='RELEASE':
-                if self.drag:self.rebuild()
+                if self.drag:self.record_stroke(); self.rebuild()
                 self.drag=False; return {'RUNNING_MODAL'}
             if e.type=='MOUSEMOVE' and self.drag:self.step(e); return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'} if not self.drag and e.type in {'MIDDLEMOUSE','WHEELUPMOUSE','WHEELDOWNMOUSE','MOUSEMOVE'} else {'RUNNING_MODAL'}
