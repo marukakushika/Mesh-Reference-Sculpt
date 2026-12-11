@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -68,7 +68,24 @@ class Surface:
 
 class MRS_OT_brush(bpy.types.Operator):
     bl_idname='mrs.brush'; bl_label='Reference brush session'; bl_options={'REGISTER','UNDO','BLOCKING'}
+    kind: StringProperty(default='Smooth')
     def invoke(self,c,e):
+        if not c.object or c.object.mode!='SCULPT':
+            self.report({'ERROR'},'スカルプトモードで使用してください'); return {'CANCELLED'}
+        if c.object.use_dynamic_topology_sculpting or c.object.data.shape_keys or c.object.data.users>1 or any(m.show_viewport for m in c.object.modifiers):
+            self.report({'ERROR'},'Dyntopo・モディファイア・共有メッシュ・シェイプキー非対応'); return {'CANCELLED'}
+        c.scene.mrs.brush=self.kind
+        self.sculpt_object=c.object
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            result=self.prepare(c,e)
+            if 'RUNNING_MODAL' not in result: self.restore_mode(c)
+            return result
+        except Exception as ex:
+            self.restore_mode(c); self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+    def restore_mode(self,c):
+        if c.object==self.sculpt_object and c.object.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+    def prepare(self,c,e):
         s=c.scene.mrs; ob=c.object; ref=s.reference
         if not ob or ob.type!='MESH' or not ref or ref.type!='MESH' or ref==ob or ob.mode!='OBJECT': self.report({'ERROR'},'Select target mesh in Object Mode and a different reference mesh'); return {'CANCELLED'}
         if ob.data.users>1 or ob.data.shape_keys: self.report({'ERROR'},'Use single-user mesh without shape keys'); return {'CANCELLED'}
@@ -83,7 +100,11 @@ class MRS_OT_brush(bpy.types.Operator):
         if attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
         self.rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices]); nm=ref.matrix_world.to_3x3().inverted().transposed(); self.rn=np.array([tuple((nm@v.normal).normalized()) for v in ref.data.vertices]); self.rtree=KDTree(len(self.rp))
         for i,p in enumerate(self.rp): self.rtree.insert(p,i)
-        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.undo_stack=[]; self.redo_stack=[]; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW'); c.window_manager.modal_handler_add(self); self.area.header_text_set('Reference Sculpt: drag LMB | Ctrl reverse | Ctrl+Z undo | Ctrl+Shift+Z redo | Enter finish | Esc cancel'); return {'RUNNING_MODAL'}
+        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.undo_stack=[]; self.redo_stack=[]; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=None
+        if not self.begin(e): return {'CANCELLED'}
+        self.drag=True
+        if self.s.preview: self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW')
+        c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
     def rebuild(self):
         self.bvh=BVHTree.FromPolygons(self.p.tolist(),[list(f.vertices) for f in self.ob.data.polygons]); self.tree=KDTree(len(self.p))
         for i,p in enumerate(self.p): self.tree.insert(p,i)
@@ -169,7 +190,8 @@ class MRS_OT_brush(bpy.types.Operator):
         shader=gpu.shader.from_builtin('UNIFORM_COLOR'); batch=batch_for_shader(shader,'LINES',{'pos':lines}); gpu.state.blend_set('ALPHA'); shader.bind(); shader.uniform_float('color',(.15,.65,1,.55)); batch.draw(shader); gpu.state.blend_set('NONE')
     def finish(self,c,cancel=False):
         if cancel:self.p=self.orig; self.write()
-        bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); self.area.header_text_set(None); self.area.tag_redraw(); return {'CANCELLED'} if cancel else {'FINISHED'}
+        if self.handle is not None: bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); self.handle=None
+        self.restore_mode(c); self.area.tag_redraw(); return {'CANCELLED'} if cancel else {'FINISHED'}
     def record_stroke(self):
         ids=self.ids.copy()
         before=self.base[ids].copy(); after=self.p[ids].copy()
@@ -191,20 +213,12 @@ class MRS_OT_brush(bpy.types.Operator):
         dest.append(item); self.surface=None; self.write(); self.rebuild()
     def modal(self,c,e):
         try:
-            if e.type=='Z' and e.ctrl and e.value=='PRESS':
-                self.history_step(e.shift); return {'RUNNING_MODAL'}
-            if e.type=='ESC':return self.finish(c,True)
-            if e.type in {'RET','NUMPAD_ENTER'} and e.value=='PRESS':return self.finish(c)
-            if e.type=='LEFTMOUSE' and e.value=='PRESS':
-                if not (self.region.x<=e.mouse_x<self.region.x+self.region.width and self.region.y<=e.mouse_y<self.region.y+self.region.height):return {'RUNNING_MODAL'}
-                self.drag=self.begin(e); return {'RUNNING_MODAL'}
-            if e.type=='LEFTMOUSE' and e.value=='RELEASE':
-                if self.drag:self.record_stroke(); self.rebuild()
-                self.drag=False; return {'RUNNING_MODAL'}
-            if e.type=='MOUSEMOVE' and self.drag:self.step(e); return {'RUNNING_MODAL'}
-            return {'PASS_THROUGH'} if not self.drag and e.type in {'MIDDLEMOUSE','WHEELUPMOUSE','WHEELDOWNMOUSE','MOUSEMOVE'} else {'RUNNING_MODAL'}
-        except Exception as ex:self.report({'ERROR'},str(ex)); return self.finish(c,True)
-
+            if e.type in {'ESC','RIGHTMOUSE'}: return self.finish(c,True)
+            if e.type=='LEFTMOUSE' and e.value=='RELEASE': return self.finish(c)
+            if e.type=='MOUSEMOVE': self.step(e)
+            return {'RUNNING_MODAL'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return self.finish(c,True)
 
 class MRS_OT_reconstruct(bpy.types.Operator):
     bl_idname='mrs.reconstruct'
@@ -795,7 +809,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.7.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -825,9 +839,8 @@ class MRS_PT_panel(bpy.types.Panel):
             for pair in [('Smooth','Push'),('Extend','Offset')]:
                 row=box.row(align=True)
                 for kind in pair:
-                    op=row.operator('mrs.enum_choice',text=choices[kind] if ja else kind,depress=s.brush==kind)
-                    op.key='brush'; op.value=kind
-            box.operator('mrs.brush',text=tr('Start ','開始：')+(choices[s.brush] if ja else s.brush),icon='BRUSH_DATA')
+                    op=row.operator('mrs.select_tool',text=choices[kind] if ja else kind,depress=s.brush==kind)
+                    op.kind=kind
             row=box.row()
             row.prop(s,'show_brush_settings',text=tr('Brush settings','ブラシの設定'),icon='TRIA_DOWN' if s.show_brush_settings else 'TRIA_RIGHT',emboss=False)
             if s.show_brush_settings:
@@ -840,7 +853,7 @@ class MRS_PT_panel(bpy.types.Panel):
                     if s.depth=='Fixed': prop(box,'fixed')
                 if (s.surface=='Poisson' and (s.brush!='Offset' or s.normal=='Surface')) or (s.brush=='Extend' and s.extend=='ARAP'):
                     box.label(text=tr('Selected method is not implemented','選択した方法は未実装です'),icon='INFO')
-            box.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
+            box.label(text=tr('Sculpt Mode: drag; release to commit','スカルプトモードでドラッグ・離して確定'))
             box.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
@@ -893,11 +906,34 @@ def make_choice_menu(key):
             op.key=key; op.value=item.identifier
     return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
 choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-classes=(MRSSettings,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+class MRS_OT_select_tool(bpy.types.Operator):
+    bl_idname='mrs.select_tool'
+    bl_label='Select reference sculpt tool'
+    kind: StringProperty()
+    def execute(self,c):
+        if not c.object or c.object.mode!='SCULPT':
+            self.report({'ERROR'},'スカルプトモードに切り替えてください'); return {'CANCELLED'}
+        result=bpy.ops.wm.tool_set_by_id(name='mrs.'+self.kind.lower())
+        if 'FINISHED' in result: c.scene.mrs.brush=self.kind
+        return result
+
+def make_sculpt_tool(kind):
+    return type('MRS_WST_'+kind,(bpy.types.WorkSpaceTool,),{
+        '__module__':__name__, 'bl_space_type':'VIEW_3D','bl_context_mode':'SCULPT',
+        'bl_idname':'mrs.'+kind.lower(),'bl_label':'Reference '+kind,
+        'bl_description':'Reference mesh '+kind+'; drag to deform',
+        'bl_icon':'ops.generic.select_circle',
+        'bl_keymap':(('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS'},{'properties':[('kind',kind)]}),
+                     ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
+    })
+sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
+classes=(MRSSettings,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
+    for tool in sculpt_tools: bpy.utils.register_tool(tool,separator=True)
 def unregister():
+    for tool in reversed(sculpt_tools): bpy.utils.unregister_tool(tool)
     clear_projection_preview()
     del bpy.types.Scene.mrs
     for cls in reversed(classes):bpy.utils.unregister_class(cls)
