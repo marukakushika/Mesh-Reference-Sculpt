@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -230,14 +230,32 @@ class MRS_OT_reconstruct(bpy.types.Operator):
     bl_label='Build surface preview'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        ob=c.object
+        sculpt=bool(ob and ob.mode=='SCULPT')
+        if sculpt and ob.use_dynamic_topology_sculpting:
+            self.report({'ERROR'},'Dyntopoを解除してください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo: return {'CANCELLED'}
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            return self.rebuild_mask(c)
+        finally:
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+    def rebuild_mask(self,c):
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         ob=c.object; s=c.scene.mrs; ref=s.reference
         if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ref or ref==ob or ref.type!='MESH':
             self.report({'ERROR'},'Select target mesh in Object Mode and a separate reference'); return {'CANCELLED'}
-        ids=[v.index for v in ob.data.vertices if v.select]
+        if ob.data.users>1 or ob.data.shape_keys:
+            self.report({'ERROR'},'共有メッシュ・シェイプキー非対応'); return {'CANCELLED'}
+        mask=ob.data.attributes.get('.sculpt_mask')
+        if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT':
+            self.report({'ERROR'},'先にマスクしてください'); return {'CANCELLED'}
+        values=np.empty(len(ob.data.vertices),dtype=np.float32)
+        mask.data.foreach_get('value',values)
+        ids=np.flatnonzero(values>=.5).tolist()
         if len(ids)<6:
-            self.report({'ERROR'},'Select at least six CT vertices in Edit Mode, then return to Object Mode'); return {'CANCELLED'}
+            self.report({'ERROR'},'マスク内に6頂点以上必要です'); return {'CANCELLED'}
         p=np.array([tuple(ob.matrix_world@ob.data.vertices[i].co) for i in ids])
         origin=p.mean(0); cell=s.recon_cell
         rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices])
@@ -300,11 +318,28 @@ class MRS_OT_reconstruct(bpy.types.Operator):
                     if all(k in index for k in tri): faces.append(tuple(index[k] for k in tri))
             if not faces: raise ValueError('No connected triangles; increase cell size or select a denser patch')
             used=sorted(set(i for f in faces for i in f)); remap={i:j for j,i in enumerate(used)}
-            mesh=bpy.data.meshes.new('MRS reconstructed surface')
-            mesh.from_pydata(verts[used].tolist(),[],[tuple(remap[i] for i in f) for f in faces]); mesh.update()
-            out=bpy.data.objects.new(ob.name+' - surface preview',mesh); c.collection.objects.link(out)
-            out['mrs_source']=ob.name; out['mrs_reference']=ref.name; out['mrs_cell']=cell; out['mrs_depth']=s.recon_depth; out['mrs_smooth']=s.recon_smooth; out['mrs_flip']=s.recon_flip; out['mrs_holes']=s.recon_holes
-            self.report({'INFO'},f'Created separate preview: {len(faces)} triangles')
+            import bmesh
+            bm=bmesh.new()
+            try:
+                bm.from_mesh(ob.data); bm.verts.index_update()
+                remove=[f for f in bm.faces if all(values[v.index]>=.5 for v in f.verts)]
+                if not remove: raise ValueError('マスク内に完全に含まれる面がありません')
+                # Preserve the unmasked side of the boundary.
+                oldverts={v for f in remove for v in f.verts}
+                bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
+                loose=[v for v in oldverts if v.is_valid and not v.link_faces]
+                if loose: bmesh.ops.delete(bm,geom=loose,context='VERTS')
+                inv=ob.matrix_world.inverted()
+                nv=[bm.verts.new(inv@Vector(verts[k])) for k in used]
+                layer=bm.verts.layers.float.get('.sculpt_mask')
+                if layer:
+                    for v in nv: v[layer]=1.0
+                for f in faces: bm.faces.new([nv[remap[k]] for k in f])
+                bm.normal_update()
+                bm.to_mesh(ob.data); ob.data.update(); ob.update_tag()
+            finally:
+                bm.free()
+            self.report({'INFO'},f'マスク面を置換 / Replaced with {len(faces)} triangles')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -841,7 +876,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -896,8 +931,8 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             prop(box,'reference')
             for k in ['recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']: prop(box,k)
-            box.label(text=tr('Select vertices in Edit Mode, then return to Object Mode','編集モードで範囲選択し、オブジェクトモードに戻る'))
-            box.operator('mrs.reconstruct',text=tr('Build surface mesh','一枚の表面メッシュを生成'))
+            box.label(text=tr('Replaces masked faces; boundary is not welded','マスク面を置換（境界は未接合）'))
+            box.operator('mrs.reconstruct',text=tr('Replace masked surface','マスク範囲を表面再構築'))
         box=section('projection','Projection and extraction','別メッシュへの投影・抽出')
         if box is not None:
             box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
