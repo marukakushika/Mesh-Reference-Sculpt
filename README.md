@@ -92,3 +92,10 @@ Select non-manifold boundary edges using Blender's native Edit Mode selection on
 CTを選択し、同じパネルの浮遊ゴミ除去を使用。最大面数と任意の最大面積（ワールド単位の二乗、0は無効）を指定するか、最大メッシュのみ残す。削除候補をマスク表示して確認後、削除を押す。最大連結成分は面数優先で保護。プレビューは既存マスクを置換する。頂点で接続された成分を判定するため、本体につながった突起は対象外。参照メッシュは変更しない。Undo登録あり。スカルプト時は一時的にオブジェクトモードへ移行。Dyntopo非対応。実機未検証。
 
 Preview disconnected components as a sculpt mask before deleting. Largest component by face count is preserved. Optional world-area threshold is combined with face count. Preview replaces existing mask. Connected protrusions are excluded. Dyntopo unsupported; runtime untested.
+
+
+## v0.5.0 — Mesh Bridge integration / メッシュブリッジ統合
+
+同じReference Sculptパネルで使用。オブジェクトモードで対象メッシュを選択し、メッシュ間隔を設定、点の選択を開始。外周に沿って3点以上をクリック。番号・三角面プレビューを表示。再クリックまたはBackspaceで点を削除、Ctrl+Z / Ctrl+Shift+Zで点のUndo/Redo、Enterで別オブジェクトの三角面パッチを生成、Escでキャンセル。4点は従来の格子方式、その他は多角形三角形分割と共有辺の細分化。細分化上限あり。自己交差しない外周順を指定すること。自動接合なし。既存の参照ブラシ、再構築、マスク投影、浮遊ゴミ除去を保持。Blender実機未検証。
+
+Object Mode, select target, pick 3+ points in boundary order. Numbered points, triangle preview, point undo/redo, Enter creates a separate patch, Esc cancels. No automatic welding. Runtime untested.
