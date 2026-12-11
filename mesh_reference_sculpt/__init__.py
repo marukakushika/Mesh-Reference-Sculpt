@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,7,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -427,37 +427,14 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 ndc=clip[ids,:3]/clip[ids,3,None]
                 x=np.floor((ndc[:,0]+1)*region.width/2+pad).astype(np.int64)
                 y=np.floor((ndc[:,1]+1)*region.height/2+pad).astype(np.int64)
-                inside=(x>=pad)&(x<pad+region.width)&(y>=pad)&(y<pad+region.height)&(abs(ndc[:,2])<=1)
+                inside=(x>=pad)&(x<pad+region.width)&(y>=pad)&(y<pad+region.height)
                 ids=ids[inside]; x=x[inside]; y=y[inside]
                 candidates.extend((start+ids[raster[y,x]]).tolist())
-            selected=[]
-            if candidates:
-                pts=[Vector(v) for v in coords]
-                tree=BVHTree.FromPolygons(pts,[tuple(f.vertices) for f in mesh.polygons])
-                inv=ct.matrix_world.inverted()
-                scale=max(float(np.ptp(coords,axis=0).max()),1e-8)
-                center=Vector((coords.min(axis=0)+coords.max(axis=0))*.5)
-                eps=max(scale*1e-5,1e-7)
-                for k in candidates:
-                    p=ct.matrix_world@pts[k]
-                    xy=vu.location_3d_to_region_2d(region,rv,p)
-                    if xy is None: continue
-                    d=vu.region_2d_to_vector_3d(region,rv,xy)
-                    o=vu.region_2d_to_origin_3d(region,rv,xy)
-                    local_d=(inv.to_3x3()@d).normalized()
-                    local_o=inv@o
-                    # Move the origin close to the mesh to avoid orthographic
-                    # far-clip precision loss, without moving past its bounds.
-                    local_o+=local_d*((center-local_o).dot(local_d)-scale*3)
-                    hit,_,_,_=tree.ray_cast(local_o,local_d)
-                    if hit is None:
-                        # Vertex-edge rays can miss due to floating point error.
-                        # Retry from just in front of the candidate, but only
-                        # accept if the full ray has no earlier occluder.
-                        hit,_,_,_=tree.ray_cast(local_o+local_d*eps,local_d)
-                    if hit is not None and (hit-pts[k]).length<=eps: selected.append(k)
+            # Through projection: include every vertex inside the screen mask,
+            # irrespective of depth, occlusion or face orientation.
+            selected=candidates
             if not selected:
-                raise ValueError(f'投影結果が空です: 境界 {len(loops)} / 範囲内頂点 {len(candidates)} / 可視頂点 0。既存マスクは保持しました')
+                raise ValueError(f'投影結果が空です: 境界 {len(loops)} / 範囲内頂点 0。既存マスクは保持しました')
             clear_projection_preview()
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             for ob in c.selected_objects: ob.select_set(False)
@@ -474,7 +451,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
             ct.update_tag()
             ct.data.update()
             if was_sculpt: bpy.ops.object.mode_set(mode='SCULPT')
-            self.report({'INFO'},f'Projected mask to {len(selected)} visible target vertices')
+            self.report({'INFO'},f'Projected mask to {len(selected)} target vertices / マスク投影完了')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
