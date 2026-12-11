@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,10,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -589,174 +589,111 @@ class MRS_OT_classify(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
-class MRS_OT_project_hole(bpy.types.Operator):
-    bl_idname='mrs.project_hole'
-    bl_label='Project between meshes / 別メッシュ投影'
+def clip_attribute(mesh,name,domain,values):
+    attr=mesh.attributes.get(name)
+    if not attr: attr=mesh.attributes.new(name,'BOOLEAN',domain)
+    attr.data.foreach_set('value',np.asarray(values,dtype=bool))
+
+def clip_read(mesh,name,n):
+    a=np.zeros(n,dtype=bool); attr=mesh.attributes.get(name)
+    if attr: attr.data.foreach_get('value',a)
+    return a
+
+def clip_restore(ob):
+    mesh=ob.data
+    for domain,name,n in [('POINT','.hide_vert',len(mesh.vertices)),('FACE','.hide_poly',len(mesh.polygons))]:
+        backup=mesh.attributes.get('mrs_backup'+name)
+        if backup:
+            clip_attribute(mesh,name,domain,clip_read(mesh,'mrs_backup'+name,n))
+            mesh.attributes.remove(backup)
+    ob['mrs_clip_on']=False
+
+class MRS_OT_clip(bpy.types.Operator):
+    bl_idname='mrs.clip'
+    bl_label='3D clipping region'
     bl_options={'REGISTER','UNDO'}
+    action: EnumProperty(items=[(k,k,'') for k in ('BUILD','ON','OFF','CLEAR')])
     def execute(self,c):
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        ct=c.scene.mrs.projection_target; ref=c.scene.mrs.projection_source
-        if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
-            self.report({'ERROR'},'異なる投影元・投影先メッシュを指定し、編集モードを終了してください / Choose distinct source and target meshes'); return {'CANCELLED'}
-        if ct.mode=='SCULPT' and ct.use_dynamic_topology_sculpting:
-            self.report({'ERROR'},'ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
-        if ct.data.users>1:
-            self.report({'ERROR'},'Target must have single-user mesh data'); return {'CANCELLED'}
-        if ct.name not in c.view_layer.objects or not ct.visible_get():
-            self.report({'ERROR'},'Target must be visible / 投影先を表示してください'); return {'CANCELLED'}
-        if c.object and c.object.mode=='EDIT':
-            self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
+        s=c.scene.mrs; ob=s.projection_target; ref=s.projection_source
+        if not ob or ob.type!='MESH' or ob!=c.object or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'作業メッシュをアクティブにし、Dyntopoを解除してください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo: return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'; mesh=ob.data
         try:
-            # Work in a local surface frame, independent of the camera.
-            loops=boundary_loops(ref.data)
-            if not loops: raise ValueError('閉じた穴の境界がありません')
-            def world_coords(ob):
-                a=np.empty(len(ob.data.vertices)*3,dtype=np.float32)
-                ob.data.vertices.foreach_get('co',a)
-                m=np.asarray(ob.matrix_world,dtype=np.float64)
-                return a.reshape(-1,3)@m[:3,:3].T+m[:3,3]
-            rp=world_coords(ref); tp=world_coords(ct); mesh=ct.data
-            if not len(mesh.polygons): raise ValueError('投影先に面がありません')
-            rim=set(v for loop in loops for v in loop)
-            incident={v:[] for v in rim}
-            lm=ref.data.loops; lv=np.empty(len(lm),dtype=np.int32); lm.foreach_get('vertex_index',lv)
-            starts=np.empty(len(ref.data.polygons),dtype=np.int32); ref.data.polygons.foreach_get('loop_start',starts)
-            hits=np.flatnonzero(np.isin(lv,list(rim)))
-            for fi in np.unique(np.searchsorted(starts,hits,side='right')-1):
-                vs=tuple(ref.data.polygons[int(fi)].vertices)
-                for v in vs:
-                    if v in incident: incident[v].append(vs)
-            mesh.calc_loop_triangles()
-            tri=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
-            mesh.loop_triangles.foreach_get('vertices',tri); tri=tri.reshape(-1,3)
-            tree=BVHTree.FromPolygons(tp.tolist(),tri.tolist(),all_triangles=True)
-            selected=set(); skipped=0
-            side_labels=None
-            attr=mesh.attributes.get('mrs_side')
-            if attr and list(ct.get('mrs_side_counts',[]))==[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]:
-                labels=np.empty(len(mesh.polygons),dtype=np.int32); attr.data.foreach_get('value',labels)
-                pi=np.empty(len(tri),dtype=np.int32); mesh.loop_triangles.foreach_get('polygon_index',pi)
-                side_labels=labels[pi]
-            side=c.scene.mrs.projection_side
-            seeds=[np.array(tuple(o.matrix_world.translation)) for o in c.scene.objects if o.get('mrs_seed_side')==side]
-            if side!='AUTO' and not seeds: raise ValueError('指定側の基準球を配置してください')
-            reach=c.scene.mrs.projection_search
-            margin=c.scene.mrs.projection_margin_world
-            for loop in loops:
-                ring=rp[loop]; origin=ring.mean(0)
-                faces=set(f for v in loop for f in incident[v])
-                normals=[]; samples=set(loop)
-                for f in faces:
-                    samples.update(f)
-                    n=np.cross(rp[f[1]]-rp[f[0]],rp[f[2]]-rp[f[0]])
-                    if np.linalg.norm(n)>1e-12: normals.append(unit(n))
-                if not normals: skipped+=1; continue
-                ns=np.asarray(normals)
-                # Align inconsistent winding to the dominant normal axis.
-                _,_,axes=np.linalg.svd(ns,full_matrices=False)
-                axis=axes[0]; ns=ns*np.where(ns@axis>=0,1,-1)[:,None]
-                pts=rp[sorted(samples)]
-                if len(pts)<6: skipped+=1; continue
-                sf=Surface(pts,ns,origin,'Quadratic')
-                poly=(ring-origin)@sf.b.T; poly=poly[:,:2]
-                q=(tp-origin)@sf.b.T
-                ids=np.flatnonzero(np.all(q[:,:2]>=poly.min(0)-abs(margin),axis=1)&np.all(q[:,:2]<=poly.max(0)+abs(margin),axis=1))
-                if not len(ids): skipped+=1; continue
-                # Rasterize the filled virtual patch once; lookup is O(vertices).
-                lo=poly.min(0)-abs(margin); hi=poly.max(0)+abs(margin)
-                step=max(float(np.max(hi-lo))/1024,1e-9)
-                w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+2)
-                grid=np.zeros((h,w),dtype=bool)
-                pp=(poly-lo)/step
-                for row in range(h):
-                    yy=row+.5; cuts=[]
-                    for a,b in zip(pp,np.roll(pp,-1,axis=0)):
-                        if (a[1]>yy)!=(b[1]>yy):
-                            cuts.append(a[0]+(yy-a[1])*(b[0]-a[0])/(b[1]-a[1]))
-                    cuts.sort()
-                    for left,right in zip(cuts[::2],cuts[1::2]):
-                        grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
-                if margin:
-                    radius=min(1024,int(np.ceil(abs(margin)/step)))
-                    # Separable square dilation/erosion, approximate world margin.
-                    for axis in (0,1):
-                        g=grid if axis==0 else grid.T
-                        pad=np.pad(g,((radius,radius),(0,0)),constant_values=False)
-                        cs=np.vstack([np.zeros((1,pad.shape[1]),dtype=np.int32),np.cumsum(pad,axis=0,dtype=np.int32)])
-                        count=cs[2*radius+1:]-cs[:-(2*radius+1)]
-                        g=count>0 if margin>0 else count==2*radius+1
-                        grid=g if axis==0 else g.T
-                pix=np.floor((q[ids,:2]-lo)/step).astype(int)
-                inside=grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]
-                ids=ids[inside]
-                if not len(ids): skipped+=1; continue
-                base=sf.project(tp[ids]); normal=sf.normals(base)
-                residual=np.linalg.norm(tp[ids]-base,axis=1)
-                # Start at an interior sample near the center of the footprint.
-                seed=None; best=float('inf')
-                order=np.argsort(np.linalg.norm(q[ids,:2]-poly.mean(0),axis=1))[:min(32,len(ids))]
-                for k in order:
-                    p=Vector(base[k]); n=Vector(normal[k])
-                    if side=='AUTO':
-                        rays=[(p,n*sign,reach) for sign in (-1,1)]
-                    else:
-                        marker=min(seeds,key=lambda v:np.linalg.norm(v-base[k]))
-                        sign=1 if np.dot(marker-base[k],normal[k])>=0 else -1
-                        d=n*sign
-                        rays=[(p+d*reach,-d,2*reach)]
-                    for ro,rd,limit in rays:
-                        hit,hn,fi,d=tree.ray_cast(ro,rd,limit)
-                        if hit is not None:
-                            if side_labels is not None and side!='AUTO' and side_labels[fi]!=(1 if side=='INNER' else 2): continue
-                            score=(hit-p).length if side=='AUTO' else d
-                            if score<best: seed=fi; best=score
-                    if seed is not None: break
-                if seed is None: skipped+=1; continue
-                # Face-connected flood constrained to footprint, distance and
-                # unsigned normal alignment; do not jump to disconnected layers.
-                eligible=np.zeros(len(tp),dtype=bool); eligible[ids]=True
-                candidate_faces=np.flatnonzero(np.any(eligible[tri],axis=1))
-                edge_map={}; allowed=set()
-                for fi in candidate_faces:
-                    if side_labels is not None and side!='AUTO' and side_labels[fi]!=(1 if side=='INNER' else 2): continue
-                    t=tri[fi]; p=tp[t]; n=np.cross(p[1]-p[0],p[2]-p[0])
-                    if np.linalg.norm(n)<1e-15: continue
-                    allowed.add(int(fi))
-                    for x,y in zip(t,np.roll(t,-1)): edge_map.setdefault(tuple(sorted((int(x),int(y)))),[]).append(int(fi))
-                if seed not in allowed: skipped+=1; continue
-                seen={seed}; stack=[seed]
-                while stack:
-                    f=stack.pop(); t=tri[f]
-                    selected.update(int(v) for v in t if eligible[v])
-                    for x,y in zip(t,np.roll(t,-1)):
-                        for g in edge_map.get(tuple(sorted((int(x),int(y)))),[]):
-                            if g not in seen: seen.add(g); stack.append(g)
-            selected=sorted(selected)
-            if not selected: raise ValueError(f'投影結果が空です: 境界 {len(loops)} / スキップ {skipped}。探索距離を確認してください。既存マスクは保持しました')
-            clear_projection_preview()
-            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
-            for ob in c.selected_objects: ob.select_set(False)
-            ct.select_set(True); c.view_layer.objects.active=ct
-            was_sculpt=True
-            mask=ct.data.attributes.get('.sculpt_mask')
-            if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'):
-                raise ValueError('Existing sculpt mask has incompatible type')
-            if not mask: mask=ct.data.attributes.new('.sculpt_mask','FLOAT','POINT')
-            values=np.zeros(len(mesh.vertices),dtype=np.float32); values[selected]=1
-            mask.data.foreach_set('value',values)
-            ct.data.vertices.foreach_set('select',values.astype(bool))
-            ct.data.update()
-            ct.update_tag()
-            ct.data.update()
-            if was_sculpt: bpy.ops.object.mode_set(mode='SCULPT')
-            self.report({'INFO'},f'Projected mask to {len(selected)} target vertices / マスク投影完了')
+            if self.action=='BUILD':
+                if not ref or ref==ob or ref.mode!='OBJECT': raise ValueError('別のベースメッシュを指定してください')
+                loops=boundary_loops(ref.data)
+                if not loops: raise ValueError('閉じた穴の境界がありません')
+                def coords(o):
+                    a=np.empty(len(o.data.vertices)*3,dtype=np.float32); o.data.vertices.foreach_get('co',a)
+                    m=np.asarray(o.matrix_world); return a.reshape(-1,3)@m[:3,:3].T+m[:3,3]
+                rp=coords(ref); tp=coords(ob); allowed=np.zeros(len(tp),dtype=bool)
+                margin=s.projection_margin_world
+                for loop in loops:
+                    ring=rp[loop]; origin=ring.mean(0)
+                    _,_,axes=np.linalg.svd(ring-origin,full_matrices=False)
+                    if len(axes)<3: continue
+                    poly=((ring-origin)@axes.T)[:,:2]
+                    q=(tp-origin)@axes.T
+                    ids=np.flatnonzero(np.all(q[:,:2]>=poly.min(0)-abs(margin),axis=1)&np.all(q[:,:2]<=poly.max(0)+abs(margin),axis=1))
+                    if not len(ids): continue
+                    # Rasterize the filled virtual patch once; lookup is O(vertices).
+                    lo=poly.min(0)-abs(margin); hi=poly.max(0)+abs(margin)
+                    step=max(float(np.max(hi-lo))/1024,1e-9)
+                    w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+2)
+                    grid=np.zeros((h,w),dtype=bool)
+                    pp=(poly-lo)/step
+                    for row in range(h):
+                        yy=row+.5; cuts=[]
+                        for a,b in zip(pp,np.roll(pp,-1,axis=0)):
+                            if (a[1]>yy)!=(b[1]>yy):
+                                cuts.append(a[0]+(yy-a[1])*(b[0]-a[0])/(b[1]-a[1]))
+                        cuts.sort()
+                        for left,right in zip(cuts[::2],cuts[1::2]):
+                            grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
+                    if margin:
+                        radius=min(1024,int(np.ceil(abs(margin)/step)))
+                        # Separable square dilation/erosion, approximate world margin.
+                        for axis in (0,1):
+                            g=grid if axis==0 else grid.T
+                            pad=np.pad(g,((radius,radius),(0,0)),constant_values=False)
+                            cs=np.vstack([np.zeros((1,pad.shape[1]),dtype=np.int32),np.cumsum(pad,axis=0,dtype=np.int32)])
+                            count=cs[2*radius+1:]-cs[:-(2*radius+1)]
+                            g=count>0 if margin>0 else count==2*radius+1
+                            grid=g if axis==0 else g.T
+                    pix=np.floor((q[ids,:2]-lo)/step).astype(int)
+                    inside=grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]
+                    ids=ids[inside]
+                    if not len(ids): continue
+
+                    allowed[ids]=True
+                if not allowed.any(): raise ValueError('クリッピング範囲が空です')
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            if ob.get('mrs_clip_on'): clip_restore(ob)
+            if self.action=='BUILD':
+                clip_attribute(mesh,'mrs_clip_allowed','POINT',allowed)
+            if self.action=='CLEAR':
+                attr=mesh.attributes.get('mrs_clip_allowed')
+                if attr: mesh.attributes.remove(attr)
+            if self.action in {'BUILD','ON'}:
+                if not mesh.attributes.get('mrs_clip_allowed'): raise ValueError('先に領域を生成してください')
+                allowed=clip_read(mesh,'mrs_clip_allowed',len(mesh.vertices))
+                oldv=clip_read(mesh,'.hide_vert',len(mesh.vertices)); oldf=clip_read(mesh,'.hide_poly',len(mesh.polygons))
+                lv=np.empty(len(mesh.loops),dtype=np.int32); mesh.loops.foreach_get('vertex_index',lv)
+                starts=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_start',starts)
+                face_ok=np.logical_and.reduceat(allowed[lv],starts) if len(starts) else np.zeros(0,dtype=bool)
+                clip_attribute(mesh,'mrs_backup.hide_vert','POINT',oldv)
+                clip_attribute(mesh,'mrs_backup.hide_poly','FACE',oldf)
+                clip_attribute(mesh,'.hide_vert','POINT',oldv|~allowed)
+                clip_attribute(mesh,'.hide_poly','FACE',oldf|~face_ok)
+                ob['mrs_clip_on']=True
+            mesh.update(); ob.update_tag()
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
-            if locals().get('was_sculpt',False) and ct.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
-
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
 
 class MRS_OT_clear_mask(bpy.types.Operator):
     bl_idname='mrs.clear_mask'
@@ -1151,24 +1088,18 @@ class MRS_PT_panel(bpy.types.Panel):
             for k in ['recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']: prop(box,k)
             box.label(text=tr('Replaces masked faces; boundary is not welded','マスク面を置換（境界は未接合）'))
             box.operator('mrs.reconstruct',text=tr('Replace masked surface','マスク範囲を表面再構築'))
-        box=section('projection','Projection and extraction','別メッシュへの投影・抽出')
+        box=section('projection','3D clipping and extraction','3Dクリッピング・領域抽出')
         if box is not None:
-            box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
-            box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
+            box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
+            box.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
+            box.prop(s,'projection_margin_world',text=tr('Margin','境界の拡大・縮小'))
+            box.operator('mrs.clip',text=tr('Build clipping region','穴の境界検索・クリッピング生成')).action='BUILD'
             row=box.row(align=True)
-            row.operator('mrs.add_seed',text=tr('Add inner sphere','内側基準球を追加')).side='INNER'
-            row.operator('mrs.add_seed',text=tr('Outer sphere','外側基準球')).side='OUTER'
-            box.label(text=tr('Move spheres in Object Mode (G)','基準球はオブジェクトモードでG移動'))
-            box.operator('mrs.capture_rim',text=tr('Draw rim in Sculpt Mode','縁を点打ち指定'))
-            box.operator('mrs.clear_rim',text=tr('Clear rims','登録した縁を全解除'))
-            box.operator('mrs.classify_sides',text=tr('Classify sides','内外面を分類・更新'))
-            box.prop(s,'projection_side',text=tr('Projection side','転写する側'))
-            box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
-            box.prop(s,'projection_search',text=tr('Search distance','両方向の探索距離'))
-            box.operator('mrs.project_hole',text=tr('Project mask','マスク投影'))
-            box.operator('mrs.clear_mask',text=tr('Clear active mesh mask','マスク全解除（作業中）')).use_target=False
-            box.operator('mrs.clear_mask',text=tr('Clear target mask','投影先のマスク全解除')).use_target=True
-            box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク範囲を別メッシュに抽出'))
+            row.operator('mrs.clip',text='ON').action='ON'
+            row.operator('mrs.clip',text='OFF').action='OFF'
+            box.operator('mrs.clip',text=tr('Clear clipping region','クリッピング領域を解除')).action='CLEAR'
+            box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
+            box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク領域を別メッシュに抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
@@ -1228,7 +1159,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
