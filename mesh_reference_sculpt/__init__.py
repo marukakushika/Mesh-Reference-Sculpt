@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,8,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -72,6 +72,8 @@ class MRS_OT_brush(bpy.types.Operator):
     bl_idname='mrs.brush'; bl_label='Reference brush session'; bl_options={'REGISTER','UNDO','BLOCKING'}
     kind: StringProperty(default='Smooth')
     def invoke(self,c,e):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         if not c.object or c.object.mode!='SCULPT':
             self.report({'ERROR'},'スカルプトモードで使用してください'); return {'CANCELLED'}
         if c.object.use_dynamic_topology_sculpting or c.object.data.shape_keys or c.object.data.users>1 or any(m.show_viewport for m in c.object.modifiers):
@@ -191,6 +193,7 @@ class MRS_OT_brush(bpy.types.Operator):
                 for a,b in zip(p[:-1],p[1:]): lines.extend([a,b])
         shader=gpu.shader.from_builtin('UNIFORM_COLOR'); batch=batch_for_shader(shader,'LINES',{'pos':lines}); gpu.state.blend_set('ALPHA'); shader.bind(); shader.uniform_float('color',(.15,.65,1,.55)); batch.draw(shader); gpu.state.blend_set('NONE')
     def finish(self,c,cancel=False):
+        cancel=cancel or np.array_equal(self.p,self.orig)
         if cancel:self.p=self.orig; self.write()
         if self.handle is not None: bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); self.handle=None
         self.restore_mode(c); self.area.tag_redraw(); return {'CANCELLED'} if cancel else {'FINISHED'}
@@ -215,7 +218,7 @@ class MRS_OT_brush(bpy.types.Operator):
         dest.append(item); self.surface=None; self.write(); self.rebuild()
     def modal(self,c,e):
         try:
-            if e.type in {'ESC','RIGHTMOUSE'}: return self.finish(c,True)
+            if e.type in {'ESC','RIGHTMOUSE'} or (e.type=='Z' and e.ctrl and e.value=='PRESS' and not e.shift): return self.finish(c,True)
             if e.type=='LEFTMOUSE' and e.value=='RELEASE': return self.finish(c)
             if e.type=='MOUSEMOVE': self.step(e)
             return {'RUNNING_MODAL'}
@@ -227,6 +230,8 @@ class MRS_OT_reconstruct(bpy.types.Operator):
     bl_label='Build surface preview'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         ob=c.object; s=c.scene.mrs; ref=s.reference
         if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ref or ref==ob or ref.type!='MESH':
             self.report({'ERROR'},'Select target mesh in Object Mode and a separate reference'); return {'CANCELLED'}
@@ -376,6 +381,8 @@ class MRS_OT_project_hole(bpy.types.Operator):
     bl_label='Project between meshes / 別メッシュ投影'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         ct=c.scene.mrs.projection_target; ref=c.scene.mrs.projection_source
         if not ct or ct.type!='MESH' or ct.mode not in {'OBJECT','SCULPT'} or not ref or ref==ct or ref.type!='MESH' or ref.mode!='OBJECT':
             self.report({'ERROR'},'異なる投影元・投影先メッシュを指定し、編集モードを終了してください / Choose distinct source and target meshes'); return {'CANCELLED'}
@@ -506,6 +513,8 @@ class MRS_OT_clear_mask(bpy.types.Operator):
     bl_label='Clear all masks / マスク全解除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         ob=c.scene.mrs.projection_target
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'}:
             self.report({'ERROR'},'投影先メッシュを指定してください'); return {'CANCELLED'}
@@ -522,7 +531,7 @@ class MRS_OT_clear_mask(bpy.types.Operator):
                     if mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('Invalid mask attribute')
                     mask.data.foreach_set('value',np.zeros(len(ob.data.vertices),dtype=np.float32))
                     ob.data.update(); ob.update_tag()
-            if '_mrs_debris_preview' in ob: del ob['_mrs_debris_preview']
+            if 'mrs_debris_preview' in ob: del ob['mrs_debris_preview']
             if c.area: c.area.tag_redraw()
             self.report({'INFO'},'マスク全解除 / Mask cleared')
             return {'FINISHED'}
@@ -534,6 +543,8 @@ class MRS_OT_extract_mask(bpy.types.Operator):
     bl_label='Extract masked mesh / マスク範囲を別メッシュに抽出'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
         ob=c.scene.mrs.projection_target
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
@@ -574,6 +585,8 @@ class MRS_OT_orient_mask(bpy.types.Operator):
     bl_label='Orient masked faces / 面の表裏をそろえる'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         ob=c.object
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'単独のメッシュを選択し、ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
@@ -648,6 +661,8 @@ class MRS_OT_debris(bpy.types.Operator):
     bl_options={'REGISTER','UNDO'}
     remove: BoolProperty(default=False)
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
         ob=c.object; s=c.scene.mrs
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob==s.reference or ob.data.users>1 or ob.data.shape_keys:
@@ -709,6 +724,8 @@ class MRS_OT_bridge(bpy.types.Operator):
     bl_label='Mesh Bridge / メッシュブリッジ'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         if c.area.type!='VIEW_3D' or not c.object or c.object.type!='MESH' or c.object.mode!='OBJECT':
             self.report({'ERROR'},'Select mesh in Object Mode / オブジェクトモードでメッシュを選択'); return {'CANCELLED'}
         self.target=c.object; self.area=c.area
@@ -810,7 +827,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.2',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.3',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -893,9 +910,12 @@ class MRS_PT_panel(bpy.types.Panel):
 class MRS_OT_enum_choice(bpy.types.Operator):
     bl_idname='mrs.enum_choice'
     bl_label='Select option / 選択'
+    bl_options={'REGISTER','UNDO'}
     key: StringProperty()
     value: StringProperty()
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         if self.key not in ('brush','surface','normal','smooth','extend','depth','recon_depth'): return {'CANCELLED'}
         setattr(c.scene.mrs,self.key,self.value)
         return {'FINISHED'}
@@ -911,8 +931,11 @@ choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smo
 class MRS_OT_select_tool(bpy.types.Operator):
     bl_idname='mrs.select_tool'
     bl_label='Select reference sculpt tool'
+    bl_options={'REGISTER','UNDO'}
     kind: StringProperty()
     def execute(self,c):
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         if not c.object or c.object.mode!='SCULPT':
             self.report({'ERROR'},'スカルプトモードに切り替えてください'); return {'CANCELLED'}
         result=bpy.ops.wm.tool_set_by_id(name='mrs.'+self.kind.lower())
