@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,12,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,13,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -19,6 +19,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
+    base_mask_steps: IntProperty(default=3,min=1,max=100)
     show_mask_region: BoolProperty(default=True)
     mask_radius: IntProperty(default=50,min=1,max=500)
     mask_strength: FloatProperty(default=.8,min=.01,max=1)
@@ -649,7 +650,7 @@ def mask_draw():
     gpu.matrix.push()
     try:
         gpu.matrix.multiply_matrix(ob.matrix_world); sh.bind()
-        if s.show_mask_region and d['region_batch']:
+        if s.show_mask_region and ob.data.attributes.get('mrs_clip_allowed') and d['region_batch']:
             sh.uniform_float('color',(1,.35,.03,.35)); d['region_batch'].draw(sh)
         if d['mask_batch']:
             sh.uniform_float('color',(.015,.015,.015,.85)); d['mask_batch'].draw(sh)
@@ -676,10 +677,8 @@ class MRS_OT_mask_brush(bpy.types.Operator):
     def invoke(self,c,e):
         ob=c.scene.mrs.projection_target
         if not ob or ob!=c.object or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting or any(m.show_viewport for m in ob.modifiers): return {'CANCELLED'}
-        if not ob.data.attributes.get('mrs_clip_allowed'):
-            self.report({'ERROR'},'先にマスク描画範囲を生成してください'); return {'CANCELLED'}
         self.ob=ob; self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW'); self.rv=c.space_data.region_3d
-        self.d=mask_session(ob); self.allowed=self.d['allowed'] if ob.get('mrs_clip_on') else np.ones(len(self.d['values']),dtype=bool)
+        self.d=mask_session(ob); self.allowed=self.d['allowed'] if ob.get('mrs_clip_on') and ob.data.attributes.get('mrs_clip_allowed') else np.ones(len(self.d['values']),dtype=bool)
         self.tree=self.d['tree']; self.values=self.d['values']; self.before={}
         self.radius=c.scene.mrs.mask_radius; self.strength=c.scene.mrs.mask_strength
         self.dab(c,e); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
@@ -747,6 +746,48 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
         ob['mrs_boundary_display']=True
         return {'FINISHED'}
 
+class MRS_OT_base_mask(bpy.types.Operator):
+    bl_idname='mrs.base_mask'
+    bl_label='Base mesh mask preparation'
+    bl_options={'REGISTER','UNDO'}
+    action: EnumProperty(items=[(k,k,'') for k in ('SELECT','MASK','GROW','SHRINK')])
+    def execute(self,c):
+        ref=c.scene.mrs.projection_source
+        if not ref or ref.type!='MESH' or ref.data.users>1: return {'CANCELLED'}
+        try:
+            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            for ob in c.selected_objects: ob.select_set(False)
+            ref.select_set(True); c.view_layer.objects.active=ref
+            mesh=ref.data
+            if self.action=='SELECT':
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.mesh.select_mode(type='EDGE')
+                bpy.ops.mesh.select_all(action='DESELECT')
+                bpy.ops.mesh.select_non_manifold(extend=False,use_wire=False,use_boundary=True,use_multi_face=False,use_non_contiguous=False,use_verts=False)
+                return {'FINISHED'}
+            n=len(mesh.vertices)
+            if self.action=='MASK':
+                values=np.zeros(n,dtype=np.float32); selected=np.empty(n,dtype=bool); mesh.vertices.foreach_get('select',selected)
+                if not selected.any(): raise ValueError('境界辺を選択してください')
+                values[selected]=1
+                clip_attribute(mesh,'mrs_base_boundary','POINT',selected)
+            else:
+                mask=mesh.attributes.get('.sculpt_mask')
+                if not mask: raise ValueError('先にマスクを作成してください')
+                values=np.empty(n,dtype=np.float32); mask.data.foreach_get('value',values)
+                edges=np.empty(len(mesh.edges)*2,dtype=np.int32); mesh.edges.foreach_get('vertices',edges); edges=edges.reshape(-1,2)
+                for _ in range(c.scene.mrs.base_mask_steps):
+                    old=values.copy()
+                    op=np.maximum if self.action=='GROW' else np.minimum
+                    op.at(values,edges[:,0],old[edges[:,1]]); op.at(values,edges[:,1],old[edges[:,0]])
+            mask=mesh.attributes.get('.sculpt_mask') or mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+            mask.data.foreach_set('value',values); mesh.update()
+            bpy.ops.object.mode_set(mode='SCULPT')
+            self.report({'INFO'},f'マスク頂点: {int(np.count_nonzero(values>=.5))}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
 class MRS_OT_clip(bpy.types.Operator):
     bl_idname='mrs.clip'
     bl_label='3D clipping region'
@@ -760,7 +801,11 @@ class MRS_OT_clip(bpy.types.Operator):
         sculpt=ob.mode=='SCULPT'; mesh=ob.data
         try:
             if self.action=='BUILD':
-                if not ref or ref==ob or ref.mode!='OBJECT': raise ValueError('別のベースメッシュを指定してください')
+                if not ref or ref==ob or ref.mode!='OBJECT': raise ValueError('ベースのマスク作成後、作業メッシュを選択してください')
+                base_mask=ref.data.attributes.get('.sculpt_mask')
+                if not base_mask: raise ValueError('先にベースメッシュのマスクを作成してください')
+                mv=np.empty(len(ref.data.vertices),dtype=np.float32); base_mask.data.foreach_get('value',mv)
+                if not np.any(mv>=.5): raise ValueError('ベースマスクが空です')
                 loops=boundary_loops(ref.data)
                 if not loops: raise ValueError('閉じた穴の境界がありません')
                 def coords(o):
@@ -769,6 +814,7 @@ class MRS_OT_clip(bpy.types.Operator):
                 rp=coords(ref); tp=coords(ob); allowed=np.zeros(len(tp),dtype=bool)
                 margin=s.projection_margin_world
                 for loop in loops:
+                    if not np.any(mv[loop]>=.5): continue
                     ring=rp[loop]; origin=ring.mean(0)
                     _,_,axes=np.linalg.svd(ring-origin,full_matrices=False)
                     if len(axes)<3: continue
@@ -806,6 +852,16 @@ class MRS_OT_clip(bpy.types.Operator):
                     if not len(ids): continue
 
                     allowed[ids]=True
+                # Include the actual painted base surface, independently of hole interiors.
+                painted=np.flatnonzero(mv>=.5)
+                if len(painted):
+                    tree=KDTree(len(rp))
+                    for i,v in enumerate(rp): tree.insert(Vector(v),i)
+                    tree.balance()
+                    for i,v in enumerate(tp):
+                        if not allowed[i]:
+                            _,j,_=tree.find(Vector(v))
+                            allowed[i]=mv[j]>=.5
                 if not allowed.any(): raise ValueError('クリッピング範囲が空です')
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             if mesh.attributes.get('mrs_backup.hide_vert') or mesh.attributes.get('mrs_backup.hide_poly'):
@@ -1248,12 +1304,16 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
             box.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
             box.prop(s,'projection_margin_world',text=tr('Margin','境界の拡大・縮小'))
-            box.operator('mrs.clip',text=tr('Build clipping region','穴の境界検索・描画範囲生成')).action='BUILD'
+            box.operator('mrs.base_mask',text=tr('Select boundary','① 非多様体境界を選択')).action='SELECT'
+            box.operator('mrs.base_mask',text=tr('Selection to mask','② 現在の選択からマスク')).action='MASK'
+            box.prop(s,'base_mask_steps',text=tr('Grow steps','拡大・縮小の段数'))
+            row=box.row(align=True)
+            row.operator('mrs.base_mask',text=tr('Grow','③ マスク拡大')).action='GROW'
+            row.operator('mrs.base_mask',text=tr('Shrink','縮小')).action='SHRINK'
+            box.operator('mrs.clip',text=tr('Build clipping region','④ マスクからクリップを作成')).action='BUILD'
             row=box.row(align=True)
             row.operator('mrs.clip',text='ON').action='ON'
             row.operator('mrs.clip',text='OFF').action='OFF'
-            box.prop(s,'boundary_width',text=tr('Boundary width','境界線の太さ'))
-            box.operator('mrs.boundary_curve',text=tr('Create boundary display','境界線オブジェクトを生成'))
             box.prop(s,'show_mask_region',text=tr('Show paintable region','描画可能領域を表示'))
             box.prop(s,'mask_radius',text=tr('Brush radius','ブラシ半径'))
             box.prop(s,'mask_strength',text=tr('Brush strength','ブラシ強度'))
@@ -1320,7 +1380,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))+(MRS_WST_mask,)
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     global _mask_draw
     _mask_draw=bpy.types.SpaceView3D.draw_handler_add(mask_draw,(),'WINDOW','POST_VIEW')
