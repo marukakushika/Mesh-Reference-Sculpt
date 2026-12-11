@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -437,18 +437,114 @@ class MRS_OT_add_seed(bpy.types.Operator):
 
 class MRS_OT_rim(bpy.types.Operator):
     bl_idname='mrs.capture_rim'
-    bl_label='Capture selected rim edges'
+    bl_label='Draw rim on sculpt mesh'
+    bl_options={'REGISTER','UNDO'}
+    def invoke(self,c,e):
+        ob=c.scene.mrs.projection_target
+        if not ob or ob!=c.object or ob.mode!='SCULPT':
+            self.report({'ERROR'},'投影先を選択してスカルプトモードにしてください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo or ob.use_dynamic_topology_sculpting or any(m.show_viewport for m in ob.modifiers):
+            self.report({'ERROR'},'Global Undoを有効にし、Dyntopoとモディファイアを無効にしてください'); return {'CANCELLED'}
+        self.target=ob; self.area=c.area
+        self.region=next(r for r in c.area.regions if r.type=='WINDOW')
+        self.rv=c.space_data.region_3d
+        self.coords=[ob.matrix_world@v.co for v in ob.data.vertices]
+        self.adj=[[] for v in self.coords]
+        for edge in ob.data.edges:
+            a,b=edge.vertices; w=(self.coords[a]-self.coords[b]).length
+            self.adj[a].append((b,w)); self.adj[b].append((a,w))
+        self.points=[]; self.undo=[]; self.redo=[]; self.paths=[]; self.cache={}
+        self.h1=bpy.types.SpaceView3D.draw_handler_add(self.draw3,(),'WINDOW','POST_VIEW')
+        self.h2=bpy.types.SpaceView3D.draw_handler_add(self.draw2,(),'WINDOW','POST_PIXEL')
+        self.area.header_text_set('Rim: click / Ctrl+Z / Enter / Esc')
+        c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+    def path(self,a,b):
+        import heapq
+        if (a,b) in self.cache: return self.cache[a,b]
+        goal=self.coords[b]; dist={a:0.}; prev={}; queue=[((self.coords[a]-goal).length,0.,a)]
+        while queue:
+            _,g,i=heapq.heappop(queue)
+            if g!=dist[i]: continue
+            if i==b:
+                path=[b]
+                while path[-1]!=a: path.append(prev[path[-1]])
+                path.reverse(); self.cache[a,b]=path; self.cache[b,a]=path[::-1]; return path
+            for j,w in self.adj[i]:
+                ng=g+w
+                if ng<dist.get(j,float('inf')):
+                    dist[j]=ng; prev[j]=i
+                    heapq.heappush(queue,(ng+(self.coords[j]-goal).length,ng,j))
+        return []
+    def refresh(self):
+        p=self.points
+        self.paths=[self.path(a,b) for a,b in zip(p,p[1:]+(p[:1] if len(p)>2 else []))]
+        self.area.tag_redraw()
+    def draw3(self):
+        if bpy.context.area!=self.area or not self.points: return
+        sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
+        sh.uniform_float('color',(1,.65,.1,1)); gpu.state.point_size_set(9)
+        try:
+            batch_for_shader(sh,'POINTS',{'pos':[self.coords[i] for i in self.points]}).draw(sh)
+            for path in self.paths:
+                if len(path)>1: batch_for_shader(sh,'LINE_STRIP',{'pos':[self.coords[i] for i in path]}).draw(sh)
+        finally: gpu.state.point_size_set(1)
+    def draw2(self):
+        import blf
+        if bpy.context.area!=self.area: return
+        for n,i in enumerate(self.points):
+            q=vu.location_3d_to_region_2d(self.region,self.rv,self.coords[i])
+            if q is not None:
+                blf.position(0,q.x+8,q.y+8,0); blf.size(0,14); blf.draw(0,str(n+1))
+    def finish(self):
+        bpy.types.SpaceView3D.draw_handler_remove(self.h1,'WINDOW')
+        bpy.types.SpaceView3D.draw_handler_remove(self.h2,'WINDOW')
+        self.area.header_text_set(None); self.area.tag_redraw()
+    def modal(self,c,e):
+        if e.value!='PRESS': return {'PASS_THROUGH'}
+        if e.type=='ESC' or c.object!=self.target or self.target.mode!='SCULPT':
+            self.finish(); return {'CANCELLED'}
+        if e.ctrl and e.type=='Z':
+            src,dst=(self.redo,self.undo) if e.shift else (self.undo,self.redo)
+            if src: dst.append(list(self.points)); self.points=src.pop()
+        elif e.type in {'RET','NUMPAD_ENTER'}:
+            if len(self.points)<3 or not all(self.paths):
+                self.report({'WARNING'},'3点以上の接続可能な点を指定してください'); return {'RUNNING_MODAL'}
+            edges=[tuple(sorted((a,b))) for path in self.paths for a,b in zip(path,path[1:])]
+            degree={}
+            for a,b in edges: degree[a]=degree.get(a,0)+1; degree[b]=degree.get(b,0)+1
+            if len(set(edges))!=len(edges) or any(v!=2 for v in degree.values()):
+                self.report({'WARNING'},'縁が交差または重複しています'); return {'RUNNING_MODAL'}
+            old={tuple(e) for e in json.loads(self.target.get('mrs_rim_edges','[]'))}
+            self.target['mrs_rim_edges']=json.dumps(sorted(old|set(edges)))
+            if 'mrs_side_counts' in self.target: del self.target['mrs_side_counts']
+            self.finish(); return {'FINISHED'}
+        elif e.type=='BACK_SPACE':
+            if self.points: self.undo.append(list(self.points)); self.redo.clear(); self.points.pop()
+        elif e.type=='LEFTMOUSE':
+            x=e.mouse_x-self.region.x; y=e.mouse_y-self.region.y
+            if not (0<=x<self.region.width and 0<=y<self.region.height): return {'PASS_THROUGH'}
+            for i,v in enumerate(self.points):
+                q=vu.location_3d_to_region_2d(self.region,self.rv,self.coords[v])
+                if q is not None and (q-Vector((x,y))).length<14:
+                    self.undo.append(list(self.points)); self.redo.clear(); self.points.pop(i); self.refresh(); return {'RUNNING_MODAL'}
+            origin=vu.region_2d_to_origin_3d(self.region,self.rv,(x,y)); direction=vu.region_2d_to_vector_3d(self.region,self.rv,(x,y))
+            inv=self.target.matrix_world.inverted()
+            hit,loc,_,fi=self.target.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
+            if hit and 0<=fi<len(self.target.data.polygons):
+                v=min(self.target.data.polygons[fi].vertices,key=lambda i:(self.target.data.vertices[i].co-loc).length_squared)
+                if v not in self.points: self.undo.append(list(self.points)); self.redo.clear(); self.points.append(v)
+        else: return {'PASS_THROUGH'}
+        self.refresh(); return {'RUNNING_MODAL'}
+
+class MRS_OT_clear_rim(bpy.types.Operator):
+    bl_idname='mrs.clear_rim'
+    bl_label='Clear registered rims'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
-        import bmesh
-        ob=c.object
-        if not ob or ob.type!='MESH' or ob.mode!='EDIT':
-            self.report({'ERROR'},'編集モードで縁の辺を選択してください'); return {'CANCELLED'}
-        bm=bmesh.from_edit_mesh(ob.data); bm.verts.index_update()
-        edges=[sorted(v.index for v in e.verts) for e in bm.edges if e.select]
-        if not edges: return {'CANCELLED'}
-        ob['mrs_rim_edges']=json.dumps(edges)
-        self.report({'INFO'},f'縁: {len(edges)} edges')
+        ob=c.scene.mrs.projection_target
+        if not ob or not c.preferences.edit.use_global_undo: return {'CANCELLED'}
+        for k in ('mrs_rim_edges','mrs_side_counts'):
+            if k in ob: del ob[k]
         return {'FINISHED'}
 
 class MRS_OT_classify(bpy.types.Operator):
@@ -1060,7 +1156,8 @@ class MRS_PT_panel(bpy.types.Panel):
             row.operator('mrs.add_seed',text=tr('Add inner sphere','内側基準球を追加')).side='INNER'
             row.operator('mrs.add_seed',text=tr('Outer sphere','外側基準球')).side='OUTER'
             box.label(text=tr('Move spheres in Object Mode (G)','基準球はオブジェクトモードでG移動'))
-            box.operator('mrs.capture_rim',text=tr('Capture selected rim','選択した縁を登録'))
+            box.operator('mrs.capture_rim',text=tr('Draw rim in Sculpt Mode','縁を点打ち指定'))
+            box.operator('mrs.clear_rim',text=tr('Clear rims','登録した縁を全解除'))
             box.operator('mrs.classify_sides',text=tr('Classify sides','内外面を分類・更新'))
             box.prop(s,'projection_side',text=tr('Projection side','転写する側'))
             box.prop(s,'projection_margin_world',text=tr('Surface margin','範囲拡大・縮小（座標単位）'))
@@ -1127,7 +1224,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_project_hole,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
