@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,17,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,18,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1070,96 +1070,47 @@ class MRS_OT_hole_limit(bpy.types.Operator):
             yield 15,'接続情報を構築中 / Building adjacency'
             adj=[[] for _ in range(n)]
             for ei,(x,y) in enumerate(edges):
-                if ei%50000==0: yield 15,'接続情報を構築中 / Building adjacency'
                 x=int(x); y=int(y); adj[x].append(y); adj[y].append(x)
-            def path(a,b,pa,pb):
-                if a==b: return [a]
-                queue=[(float(np.linalg.norm(coords[a]-coords[b])),0.,a)]
-                cost={a:0.}; prev={}
-                segment=pb-pa; length2=max(float(segment@segment),1e-20)
-                iterations=0
-                while queue:
-                    iterations+=1
-                    if iterations%2000==0: yield None
-                    _,g,v=heapq.heappop(queue)
-                    if g!=cost.get(v): continue
-                    if v==b:
-                        out=[v]
-                        while v!=a: v=prev[v]; out.append(v)
-                        return out[::-1]
-                    for w in adj[v]:
-                        p=coords[w]; t=np.clip(float((p-pa)@segment)/length2,0,1)
-                        deviation=float(np.linalg.norm(p-pa-t*segment))
-                        if s.hole_limit_depth and deviation>s.hole_depth+s.hole_match: continue
-                        step=float(np.linalg.norm(p-coords[v]))
-                        ng=g+step*(1+deviation/max(s.hole_match,1e-9))
-                        if ng<cost.get(w,float('inf')):
-                            cost[w]=ng; prev[w]=v
-                            heapq.heappush(queue,(ng+float(np.linalg.norm(p-coords[b])),ng,w))
-                return None
-            def relay_path(gen,pct,label):
-                while True:
-                    try: next(gen)
-                    except StopIteration as done: return done.value
-                    yield pct,label
-            result=np.zeros(n,dtype=bool); matched=0; failed=0
+                if ei%50000==0: yield 15,'接続情報を構築中 / Building adjacency'
+            rim_seeds=set(); matched=0
             for li,loop in enumerate(loops):
-                pct=20+75*li/max(len(loops),1)
-                yield pct,f'境界 {li+1}/{len(loops)}: 対応点探索 / Matching'
-                rim=np.array([tuple(ref.matrix_world@ref.data.vertices[i].co) for i in loop])
-                anchors=[]
-                for pi,pt in enumerate(rim):
-                    if pi%500==0: yield pct,f'境界 {li+1}/{len(loops)}: 対応点 {pi}/{len(rim)}'
-                    hit,normal,index,dist=tree.find_nearest(Vector(pt),s.hole_match)
+                found=False
+                for pi,k in enumerate(loop):
+                    if pi%500==0: yield 20+30*li/max(len(loops),1),f'境界 {li+1}/{len(loops)}: 対応面 {pi}/{len(loop)}'
+                    pt=ref.matrix_world@ref.data.vertices[k].co
+                    hit,normal,index,dist=tree.find_nearest(pt,s.hole_match)
                     if hit is None: continue
-                    v=min(tris[index],key=lambda k:float(np.linalg.norm(coords[k]-pt)))
-                    if not anchors or anchors[-1][0]!=v: anchors.append((v,pt))
-                if len(anchors)>1 and anchors[0][0]==anchors[-1][0]: anchors.pop()
-                if len(anchors)<3: failed+=1; continue
-                ring=[]; valid=True
-                for ri,((a,pa),(b,pb)) in enumerate(zip(anchors,anchors[1:]+anchors[:1])):
-                    if ri%20==0: yield pct,f'境界 {li+1}/{len(loops)}: 輪郭 {ri}/{len(anchors)}'
-                    route=yield from relay_path(path(a,b,pa,pb),pct,f'境界 {li+1}/{len(loops)}: 輪郭 {ri+1}/{len(anchors)}')
-                    if route is None: valid=False; break
-                    ring.extend(route[:-1])
-                if not valid or len(set(ring))<3 or len(set(ring))!=len(ring):
-                    failed+=1; continue
-                barrier=set(ring)
-                result[ring]=True
-                # Flood each region adjacent to the closed surface path.
-                yield pct,f'境界 {li+1}/{len(loops)}: 内側を探索 / Flood fill'
-                seen=set(barrier); regions=[]
-                for v in ring:
-                    for seed in adj[v]:
-                        if seed in seen: continue
-                        queue=deque([seed]); seen.add(seed); component=[]; votes=0
-                        while queue:
-                            w=queue.popleft(); component.append(w); votes+=int(original[w]>=.5)
-                            if len(component)%10000==0: yield pct,f'境界 {li+1}/{len(loops)}: 内側探索 {len(component)} 頂点'
-                            for u in adj[w]:
-                                if u not in seen: seen.add(u); queue.append(u)
-                        regions.append((component,votes))
-                # A non-separating path cannot safely define an interior.
-                if len(regions)<2:
-                    failed+=1; continue
-                # Prefer the side with higher inverted-mask density; size breaks ties.
-                interior,_=max(regions,key=lambda item:(item[1]/max(len(item[0]),1),-len(item[0])))
-                result[interior]=True
-                if s.hole_limit_margin and s.hole_margin>0:
-                    distances={v:0. for v in ring}; heap=[(0.,v) for v in ring]; heapq.heapify(heap)
-                    count=0
-                    while heap:
-                        count+=1
-                        if count%2000==0: yield pct,f'境界 {li+1}/{len(loops)}: 余白を拡張 / Margin'
-                        d,v=heapq.heappop(heap)
-                        if d!=distances[v]: continue
-                        result[v]=True
-                        for w in adj[v]:
-                            nd=d+float(np.linalg.norm(coords[w]-coords[v]))
-                            if nd<=s.hole_margin and nd<distances.get(w,float('inf')):
-                                distances[w]=nd; heapq.heappush(heap,(nd,w))
-                matched+=1
-            if failed: self.report({'WARNING'},f'輪郭または内外判定が不完全な境界: {failed}')
+                    if s.hole_limit_depth and dist>s.hole_depth: continue
+                    rim_seeds.update(tris[index]); found=True
+                matched+=int(found)
+            if not rim_seeds: raise ValueError('対応する境界面がありません。元のマスクを保持します')
+            # Expand only the matched surface, never reconstruct a polygon.
+            distances={v:0. for v in rim_seeds}
+            heap=[(0.,v) for v in rim_seeds]; heapq.heapify(heap)
+            margin=s.hole_margin if s.hole_limit_margin else 0.
+            count=0
+            while heap:
+                d,v=heapq.heappop(heap)
+                if d!=distances[v]: continue
+                count+=1
+                if count%10000==0: yield 55,f'境界余白 / Margin: {count}'
+                for w in adj[v]:
+                    nd=d+float(np.linalg.norm(coords[w]-coords[v]))
+                    if nd<=margin and nd<distances.get(w,float('inf')):
+                        distances[w]=nd; heapq.heappush(heap,(nd,w))
+            result=np.zeros(n,dtype=bool)
+            seeds=list(distances); result[seeds]=True
+            # Keep only existing masked components touching the matched rim.
+            existing=original>=.5
+            queue=deque(seeds); count=0
+            while queue:
+                v=queue.popleft(); count+=1
+                if count%10000==0: yield 75,f'既存マスクの連結探索 / Connected mask: {count}'
+                for w in adj[v]:
+                    if existing[w] and not result[w]:
+                        result[w]=True; queue.append(w)
+            if matched<len(loops):
+                self.report({'WARNING'},f'対応境界 {matched}/{len(loops)}。未対応境界あり')
             if not result.any(): raise ValueError('対応面がありません。境界対応距離・余白・奥行きを調整してください')
             yield 98,'マスクを反映中 / Applying mask'
             if not saved:
