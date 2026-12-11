@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,9,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -524,8 +524,11 @@ class MRS_OT_project_hole(bpy.types.Operator):
             if not len(mesh.polygons): raise ValueError('投影先に面がありません')
             rim=set(v for loop in loops for v in loop)
             incident={v:[] for v in rim}
-            for f in ref.data.polygons:
-                vs=tuple(f.vertices)
+            lm=ref.data.loops; lv=np.empty(len(lm),dtype=np.int32); lm.foreach_get('vertex_index',lv)
+            starts=np.empty(len(ref.data.polygons),dtype=np.int32); ref.data.polygons.foreach_get('loop_start',starts)
+            hits=np.flatnonzero(np.isin(lv,list(rim)))
+            for fi in np.unique(np.searchsorted(starts,hits,side='right')-1):
+                vs=tuple(ref.data.polygons[int(fi)].vertices)
                 for v in vs:
                     if v in incident: incident[v].append(vs)
             mesh.calc_loop_triangles()
@@ -564,15 +567,32 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 q=(tp-origin)@sf.b.T
                 ids=np.flatnonzero(np.all(q[:,:2]>=poly.min(0)-abs(margin),axis=1)&np.all(q[:,:2]<=poly.max(0)+abs(margin),axis=1))
                 if not len(ids): skipped+=1; continue
-                xy=q[ids,:2]; inside=np.zeros(len(ids),dtype=bool); dist=np.full(len(ids),np.inf)
-                for a,b in zip(poly,np.roll(poly,-1,axis=0)):
-                    if abs(b[1]-a[1])>1e-15:
-                        inside ^= ((a[1]>xy[:,1])!=(b[1]>xy[:,1])) & (xy[:,0]<(b[0]-a[0])*(xy[:,1]-a[1])/(b[1]-a[1])+a[0])
-                    if margin:
-                        ab=b-a; t=np.clip((xy-a)@ab/max(ab@ab,1e-20),0,1)
-                        dist=np.minimum(dist,np.linalg.norm(xy-a-t[:,None]*ab,axis=1))
-                if margin>0: inside |= dist<=margin
-                elif margin<0: inside &= dist>=-margin
+                # Rasterize the filled virtual patch once; lookup is O(vertices).
+                lo=poly.min(0)-abs(margin); hi=poly.max(0)+abs(margin)
+                step=max(float(np.max(hi-lo))/1024,1e-9)
+                w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+2)
+                grid=np.zeros((h,w),dtype=bool)
+                pp=(poly-lo)/step
+                for row in range(h):
+                    yy=row+.5; cuts=[]
+                    for a,b in zip(pp,np.roll(pp,-1,axis=0)):
+                        if (a[1]>yy)!=(b[1]>yy):
+                            cuts.append(a[0]+(yy-a[1])*(b[0]-a[0])/(b[1]-a[1]))
+                    cuts.sort()
+                    for left,right in zip(cuts[::2],cuts[1::2]):
+                        grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
+                if margin:
+                    radius=min(1024,int(np.ceil(abs(margin)/step)))
+                    # Separable square dilation/erosion, approximate world margin.
+                    for axis in (0,1):
+                        g=grid if axis==0 else grid.T
+                        pad=np.pad(g,((radius,radius),(0,0)),constant_values=False)
+                        cs=np.vstack([np.zeros((1,pad.shape[1]),dtype=np.int32),np.cumsum(pad,axis=0,dtype=np.int32)])
+                        count=cs[2*radius+1:]-cs[:-(2*radius+1)]
+                        g=count>0 if margin>0 else count==2*radius+1
+                        grid=g if axis==0 else g.T
+                pix=np.floor((q[ids,:2]-lo)/step).astype(int)
+                inside=grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]
                 ids=ids[inside]
                 if not len(ids): skipped+=1; continue
                 base=sf.project(tp[ids]); normal=sf.normals(base)
