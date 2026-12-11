@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,3,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,3,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -66,7 +66,7 @@ class MRS_OT_brush(bpy.types.Operator):
         if attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
         self.rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices]); nm=ref.matrix_world.to_3x3().inverted().transposed(); self.rn=np.array([tuple((nm@v.normal).normalized()) for v in ref.data.vertices]); self.rtree=KDTree(len(self.rp))
         for i,p in enumerate(self.rp): self.rtree.insert(p,i)
-        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=bpy.types.SpaceView3D.draw_handler_add(self.draw,(),'WINDOW','POST_VIEW'); c.window_manager.modal_handler_add(self); self.area.header_text_set('Reference Sculpt: drag LMB | Ctrl reverse | Enter finish | Esc cancel'); return {'RUNNING_MODAL'}
+        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW'); c.window_manager.modal_handler_add(self); self.area.header_text_set('Reference Sculpt: drag LMB | Ctrl reverse | Enter finish | Esc cancel'); return {'RUNNING_MODAL'}
     def rebuild(self):
         self.bvh=BVHTree.FromPolygons(self.p.tolist(),[list(f.vertices) for f in self.ob.data.polygons]); self.tree=KDTree(len(self.p))
         for i,p in enumerate(self.p): self.tree.insert(p,i)
@@ -140,7 +140,7 @@ class MRS_OT_brush(bpy.types.Operator):
                         factor*=.5
                     out=b+(out-b)*factor if valid else b
         out[self.w<=0]=b[self.w<=0]; self.p[ids]=out; self.write(); self.changed=True
-    def draw(self):
+    def _draw_preview(self):
         if not self.s.preview or self.surface is None:return
         sf=self.surface; t=np.linspace(-self.radius,self.radius,13); lines=[]
         for x in t:
@@ -252,7 +252,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.3.0',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']}; data.update(version='0.3.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
