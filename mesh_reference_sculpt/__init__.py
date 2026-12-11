@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,18,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,18,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -23,6 +23,9 @@ class MRSSettings(bpy.types.PropertyGroup):
     hole_match: FloatProperty(default=.5,min=.000001,precision=4)
     hole_margin: FloatProperty(default=1,min=0,precision=4)
     hole_depth: FloatProperty(default=2,min=0,precision=4)
+    purge_upper: FloatProperty(default=2.,min=0,precision=4)
+    purge_lower: FloatProperty(default=1.,min=0,precision=4)
+    purge_boundary: FloatProperty(default=.15,min=0,precision=4)
     hole_limit_margin: BoolProperty(default=True)
     hole_limit_depth: BoolProperty(default=True)
     limit_depth: BoolProperty(default=True)
@@ -1128,6 +1131,78 @@ class MRS_OT_hole_limit(bpy.types.Operator):
             if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
             if c.area: c.area.tag_redraw()
 
+class MRS_OT_purge_overlap(bpy.types.Operator):
+    bl_idname='mrs.purge_overlap'
+    bl_label='Exclude mask over existing surface'
+    bl_options={'REGISTER','UNDO'}
+    execute=MRS_OT_hole_limit.execute
+    modal=MRS_OT_hole_limit.modal
+    _finish=MRS_OT_hole_limit._finish
+    def _process(self,c):
+        s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
+        if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'Select separate reference and target meshes; disable Dyntopo'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Enable Global Undo'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
+            if not mask: raise ValueError('Create a mask first')
+            values=np.empty(len(mesh.vertices),dtype=np.float32)
+            mask.data.foreach_get('value',values)
+            ids=np.flatnonzero(values>=.5)
+            yield 5,'Building reference BVH'
+            rm=ref.data; rm.calc_loop_triangles()
+            verts=[ref.matrix_world@v.co for v in rm.vertices]
+            tris=[tuple(t.vertices) for t in rm.loop_triangles]
+            if not tris: raise ValueError('Reference has no faces')
+            tree=BVHTree.FromPolygons(verts,tris,all_triangles=True)
+            width=s.purge_boundary; upper=s.purge_upper; lower=s.purge_lower
+            segments=[]; kd=None; maxhalf=0.
+            if width>0:
+                counts=np.zeros(len(rm.edges),dtype=np.int32)
+                ei=np.empty(len(rm.loops),dtype=np.int32); rm.loops.foreach_get('edge_index',ei)
+                np.add.at(counts,ei,1)
+                for k in np.flatnonzero(counts==1):
+                    a,b=rm.edges[int(k)].vertices
+                    x,y=verts[a],verts[b]
+                    segments.append((x,y))
+                if segments:
+                    kd=KDTree(len(segments))
+                    for i,(x,y) in enumerate(segments):
+                        kd.insert((x+y)*.5,i); maxhalf=max(maxhalf,(y-x).length*.5)
+                    kd.balance()
+            removed=0; reach=max(upper,lower)
+            eps=max(1e-7,reach*1e-6)
+            for j,k in enumerate(ids):
+                if j%2000==0: yield 10+85*j/max(1,len(ids)),f'Checking existing surface {j}/{len(ids)}'
+                p=ob.matrix_world@mesh.vertices[int(k)].co
+                q,n,idx,d=tree.find_nearest(p,reach+eps)
+                if q is None or n.length_squared==0: continue
+                # Require a perpendicular projection onto a real triangle, not just proximity to a rim.
+                delta=p-q; signed=delta.dot(n)
+                if (delta-n*signed).length>eps: continue
+                if signed>upper+eps or signed< -lower-eps: continue
+                protected=False
+                if kd:
+                    for _,i,_ in kd.find_range(q,width+maxhalf):
+                        x,y=segments[i]; v=y-x
+                        t=max(0.,min(1.,(q-x).dot(v)/v.length_squared)) if v.length_squared else 0.
+                        if (q-(x+v*t)).length<=width:
+                            protected=True; break
+                if protected: continue
+                values[int(k)]=0.; removed+=1
+            yield 98,'Applying mask'
+            mask.data.foreach_set('value',values)
+            mesh.update(); ob.update_tag()
+            self.report({'INFO'},f'Excluded {removed} masked vertices')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+
 class MRS_OT_native_mask_adjust(bpy.types.Operator):
     bl_idname='mrs.native_mask_adjust'
     bl_label='Adjust protection mask'
@@ -1605,6 +1680,10 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
             if s.hole_limit_depth: box.prop(s,'hole_depth',text=tr('Depth','奥行き'))
             box.operator('mrs.hole_limit',text=tr('Limit to holes','⑤ 境界基準でマスクを限定'))
+            box.prop(s,'purge_upper',text=tr('Above surface','表面上方向'))
+            box.prop(s,'purge_lower',text=tr('Below surface','表面下方向'))
+            box.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
+            box.operator('mrs.purge_overlap',text=tr('Exclude mask over existing surface','既存表面上のマスクを除外'))
             box.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
             row=box.row(align=True)
             row.operator('mrs.native_mask_adjust',text=tr('Grow mask','② 保護範囲拡大')).action='GROW'
@@ -1624,14 +1703,6 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
-        box=section('debris','Floating debris removal','浮遊ゴミの除去')
-        if box is not None:
-            box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
-            if not s.debris_all:
-                box.prop(s,'debris_faces',text=tr('Maximum faces','ゴミ1個あたりの最大面数'))
-                box.prop(s,'debris_area',text=tr('Maximum area (0 = off)','最大面積（0で無効）'))
-            box.operator('mrs.debris',text=tr('Preview debris mask','削除候補をマスク表示')).remove=False
-            box.operator('mrs.debris',text=tr('Delete previewed debris','確認済みのゴミを削除')).remove=True
 
 
 class MRS_OT_enum_choice(bpy.types.Operator):
@@ -1679,7 +1750,7 @@ def make_sculpt_tool(kind):
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
 sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     global _mask_draw
     _mask_draw=None
