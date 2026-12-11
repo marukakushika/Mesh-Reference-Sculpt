@@ -59,3 +59,8 @@ Ctrl+Z undoes the last completed brush stroke; during a drag it cancels the curr
 4. The operator replaces the CT sculpt mask and vertex selection. In Sculpt Mode the mask marks the selected region (invert if you want to sculpt inside it); in Edit Mode use vertex selection. Ctrl+Z undoes the operation.
 
 The boundary is projected into the current viewport. Each CT vertex inside the projected polygon is tested against the first CT BVH ray intersection. Hidden layers are excluded. No geometry is changed. One loop at a time; coarse meshes may leave gaps at the outline; no clipping or topology subdivision. Runtime in Blender not yet verified. Existing reconstruction flip and hole controls are also exposed in the panel.
+
+
+## v0.4.1 — Projection margin
+
+Set Projection margin (px) before projecting: positive expands, negative erodes, zero uses the original outline. Distance is measured to the projected polygon edges in viewport pixels; zoom affects physical width. First-hit CT visibility filtering remains active. Re-run to replace the previous mask; Ctrl+Z restores it. Runtime not yet tested in Blender.
