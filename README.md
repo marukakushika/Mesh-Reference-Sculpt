@@ -64,3 +64,10 @@ The boundary is projected into the current viewport. Each CT vertex inside the p
 ## v0.4.1 — Projection margin
 
 Set Projection margin (px) before projecting: positive expands, negative erodes, zero uses the original outline. Distance is measured to the projected polygon edges in viewport pixels; zoom affects physical width. First-hit CT visibility filtering remains active. Re-run to replace the previous mask; Ctrl+Z restores it. Runtime not yet tested in Blender.
+
+
+## v0.4.2 — 日本語 / English
+
+パネル上部の Language / 言語 で日本語（初期値）とEnglishを切り替えます。設定値と計算処理は共通です。日本語表示はパネル・設定名・選択肢・操作ボタンに対応します。内部エラーや一部ツールチップは英語のままです。
+
+Switch the panel language at the top. Japanese is the default. Existing settings and algorithms are shared. Internal errors and some tooltips remain English. Blender runtime testing pending.
