@@ -85,3 +85,10 @@ Set ZEISS reference, enter CT Sculpt Mode and project. All closed reference boun
 v0.4.3の自動全境界検出を廃止。ZEISSの編集モードで選択解除後、Blender標準の非多様体選択（境界）を使用し、オブジェクトモードへ戻る。CTを選択してスカルプトモードに入り、投影する。選択済みの閉じた境界のみ対象。複数ループ対応。非境界の非多様体エッジや開いた・分岐した輪郭は対象外。実機未検証。
 
 Select non-manifold boundary edges using Blender's native Edit Mode selection on ZEISS, return to Object Mode, then select CT and enter Sculpt Mode. Project only selected closed boundary loops, including multiple loops. Automatic selection from v0.4.3 is superseded. Runtime untested.
+
+
+## v0.4.5 — 浮遊ゴミ除去 / Floating debris removal
+
+CTを選択し、同じパネルの浮遊ゴミ除去を使用。最大面数と任意の最大面積（ワールド単位の二乗、0は無効）を指定するか、最大メッシュのみ残す。削除候補をマスク表示して確認後、削除を押す。最大連結成分は面数優先で保護。プレビューは既存マスクを置換する。頂点で接続された成分を判定するため、本体につながった突起は対象外。参照メッシュは変更しない。Undo登録あり。スカルプト時は一時的にオブジェクトモードへ移行。Dyntopo非対応。実機未検証。
+
+Preview disconnected components as a sculpt mask before deleting. Largest component by face count is preserved. Optional world-area threshold is combined with face count. Preview replaces existing mask. Connected protrusions are excluded. Dyntopo unsupported; runtime untested.
