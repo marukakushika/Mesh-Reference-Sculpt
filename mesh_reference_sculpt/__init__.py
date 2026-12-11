@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,13,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,14,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -19,6 +19,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
+    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description='World-space distance to base surface')
     base_mask_steps: IntProperty(default=3,min=1,max=100)
     show_mask_region: BoolProperty(default=True)
     mask_radius: IntProperty(default=50,min=1,max=500)
@@ -935,6 +936,58 @@ class MRS_OT_clear_mask(bpy.types.Operator):
             if sculpt and ob.mode=='OBJECT' and c.object==ob: bpy.ops.object.mode_set(mode='SCULPT')
             if c.area: c.area.tag_redraw()
 
+class MRS_OT_overlap_mask(bpy.types.Operator):
+    bl_idname='mrs.overlap_mask'
+    bl_label='Protect overlapping surface'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
+        if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'別々のメッシュを指定し、作業メッシュをアクティブにしてください。Dyntopoは解除してください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            ref.data.calc_loop_triangles()
+            if not len(ref.data.loop_triangles): raise ValueError('ベースメッシュに面がありません')
+            verts=[ref.matrix_world@v.co for v in ref.data.vertices]
+            tris=[tuple(t.vertices) for t in ref.data.loop_triangles]
+            tree=BVHTree.FromPolygons(verts,tris,all_triangles=True)
+            values=np.zeros(len(ob.data.vertices),dtype=np.float32)
+            tol=s.overlap_distance
+            for v in ob.data.vertices:
+                hit,normal,index,distance=tree.find_nearest(ob.matrix_world@v.co,tol)
+                if hit is not None and distance<=tol: values[v.index]=1
+            mesh=ob.data
+            if mesh.attributes.get('mrs_backup.hide_vert') or mesh.attributes.get('mrs_backup.hide_poly'): clip_restore(ob)
+            _mask_sessions.pop(ob.as_pointer(),None)
+            ob['mrs_clip_on']=False
+            attr=mesh.attributes.get('mrs_clip_allowed')
+            if attr: mesh.attributes.remove(attr)
+            mask=mesh.attributes.get('.sculpt_mask')
+            if mask is None: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+            mask.data.foreach_set('value',values); mesh.update(); ob.update_tag()
+            self.report({'INFO'},f'保護頂点: {int(values.sum())} / {len(values)}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
+
+class MRS_OT_native_mask_adjust(bpy.types.Operator):
+    bl_idname='mrs.native_mask_adjust'
+    bl_label='Adjust protection mask'
+    bl_options={'REGISTER','UNDO'}
+    action: EnumProperty(items=[(k,k,'') for k in ('GROW','SHRINK','INVERT')])
+    def execute(self,c):
+        ob=c.scene.mrs.projection_target
+        if not ob or c.object!=ob or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting:
+            self.report({'ERROR'},'作業メッシュをスカルプトモードにしてください'); return {'CANCELLED'}
+        if self.action=='INVERT': return bpy.ops.paint.mask_flood_fill(mode='INVERT')
+        for _ in range(c.scene.mrs.base_mask_steps):
+            bpy.ops.sculpt.mask_filter(filter_type='GROW' if self.action=='GROW' else 'SHRINK',iterations=1,auto_iteration_count=False)
+        return {'FINISHED'}
+
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
     bl_label='Extract masked mesh / マスク範囲を別メッシュに抽出'
@@ -946,23 +999,19 @@ class MRS_OT_extract_mask(bpy.types.Operator):
         ob=c.scene.mrs.projection_target
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'投影先を指定し、ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
-        if c.object and c.object.mode not in {'OBJECT','SCULPT'}:
+        if c.object!=ob or c.object.mode not in {'OBJECT','SCULPT'}:
             self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'; bm=bmesh.new(); newmesh=None; newob=None
         try:
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
-            d=_mask_sessions.get(ob.as_pointer())
-            if d and len(d['values'])==len(ob.data.vertices): values=d['values'].copy()
-            else:
-                mask=ob.data.attributes.get('.sculpt_mask')
-                if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('マスクがありません')
-                values=np.empty(len(ob.data.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
-            if ob.get('mrs_clip_on') and ob.data.attributes.get('mrs_clip_allowed'):
-                values[~clip_read(ob.data,'mrs_clip_allowed',len(values))]=0
+            mask=ob.data.attributes.get('.sculpt_mask')
+            if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('先に保護マスクを作成してください')
+            values=np.empty(len(ob.data.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
+            values=1-values
             bm.from_mesh(ob.data); bm.verts.index_update()
-            bmesh.ops.delete(bm,geom=[v for v in bm.verts if values[v.index]<.5],context='VERTS')
+            bmesh.ops.delete(bm,geom=[v for v in bm.verts if values[v.index]<=.5],context='VERTS')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
-            if not bm.faces: raise ValueError('マスクに完全に含まれる面がありません')
+            if not bm.faces: raise ValueError('保護されていない面がありません')
             newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
             for mat in ob.data.materials: newmesh.materials.append(mat)
             bm.to_mesh(newmesh)
@@ -1303,24 +1352,16 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
             box.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
-            box.prop(s,'projection_margin_world',text=tr('Margin','境界の拡大・縮小'))
-            box.operator('mrs.base_mask',text=tr('Select boundary','① 非多様体境界を選択')).action='SELECT'
-            box.operator('mrs.base_mask',text=tr('Selection to mask','② 現在の選択からマスク')).action='MASK'
-            box.prop(s,'base_mask_steps',text=tr('Grow steps','拡大・縮小の段数'))
+            box.prop(s,'overlap_distance',text=tr('Overlap tolerance','重複判定距離'))
+            box.operator('mrs.overlap_mask',text=tr('Protect overlap','① 重複部分を保護マスク'))
+            box.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
             row=box.row(align=True)
-            row.operator('mrs.base_mask',text=tr('Grow','③ マスク拡大')).action='GROW'
-            row.operator('mrs.base_mask',text=tr('Shrink','縮小')).action='SHRINK'
-            box.operator('mrs.clip',text=tr('Build clipping region','④ マスクからクリップを作成')).action='BUILD'
-            row=box.row(align=True)
-            row.operator('mrs.clip',text='ON').action='ON'
-            row.operator('mrs.clip',text='OFF').action='OFF'
-            box.prop(s,'show_mask_region',text=tr('Show paintable region','描画可能領域を表示'))
-            box.prop(s,'mask_radius',text=tr('Brush radius','ブラシ半径'))
-            box.prop(s,'mask_strength',text=tr('Brush strength','ブラシ強度'))
-            box.operator('mrs.mask_tool',text=tr('Restricted mask brush','範囲制限マスクブラシ'))
-            box.operator('mrs.clip',text=tr('Clear clipping region','クリッピング領域を解除')).action='CLEAR'
+            row.operator('mrs.native_mask_adjust',text=tr('Grow mask','② 保護範囲拡大')).action='GROW'
+            row.operator('mrs.native_mask_adjust',text=tr('Shrink mask','縮小')).action='SHRINK'
+            box.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
+            box.label(text=tr('Use standard Sculpt Mask brush','標準マスクブラシで手動調整'))
             box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
-            box.operator('mrs.extract_mask',text=tr('Extract masked mesh','マスク領域を別メッシュに抽出'))
+            box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','③ マスクされていない面を抽出'))
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
@@ -1379,11 +1420,11 @@ def make_sculpt_tool(kind):
         'bl_keymap':(('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS'},{'properties':[('kind',kind)]}),
                      ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
     })
-sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))+(MRS_WST_mask,)
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_native_mask_adjust,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
 def register():
     global _mask_draw
-    _mask_draw=bpy.types.SpaceView3D.draw_handler_add(mask_draw,(),'WINDOW','POST_VIEW')
+    _mask_draw=None
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
     for tool in sculpt_tools: bpy.utils.register_tool(tool,separator=True)
