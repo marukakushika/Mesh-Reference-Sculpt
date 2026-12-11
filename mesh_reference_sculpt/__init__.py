@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,4,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -287,7 +287,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
         bm=bmesh.new()
         try:
             bm.from_mesh(ref.data)
-            edges=[e for e in bm.edges if e.is_boundary]
+            edges=[e for e in bm.edges if e.is_boundary and e.select]
             adj={}
             for e in edges:
                 x,y=e.verts; adj.setdefault(x,[]).append(y); adj.setdefault(y,[]).append(x)
@@ -312,7 +312,7 @@ class MRS_OT_project_hole(bpy.types.Operator):
                 if any(q is None for q in poly): continue
                 if max(q.x for q in poly)<0 or min(q.x for q in poly)>region.width or max(q.y for q in poly)<0 or min(q.y for q in poly)>region.height: continue
                 loops.append(poly)
-            if not loops: raise ValueError('No closed boundary loops in view')
+            if not loops: raise ValueError('No selected closed boundary loops in view / 選択済みの閉じた穴の境界がありません')
             margin=c.scene.mrs.hole_margin
             bounds=[(min(q.x for q in poly)-max(0,margin),max(q.x for q in poly)+max(0,margin),min(q.y for q in poly)-max(0,margin),max(q.y for q in poly)+max(0,margin)) for poly in loops]
             def in_margin(p):
@@ -382,7 +382,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.3',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.4.4',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -417,7 +417,7 @@ class MRS_PT_panel(bpy.types.Panel):
         for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
         box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
         box=l.box(); box.label(text=tr('ZEISS Hole Projection','ZEISSの穴を投影'))
-        box.label(text=tr('Detect all closed boundaries; CT Sculpt Mode','穴の境界を自動検出・CTスカルプトモード'))
+        box.label(text=tr('Select non-manifold on ZEISS; then CT Sculpt Mode','ZEISSで非多様体を選択後、CTスカルプトモード'))
         prop(box,'hole_margin')
         box.operator('mrs.project_hole',text=tr('Project ZEISS hole to CT','CT最前面にマスク投影'))
 
