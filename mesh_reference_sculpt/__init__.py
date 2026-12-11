@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,5,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,11 @@ from gpu_extras.batch import batch_for_shader
 def enum(items): return [(x,x,'') for x in items]
 def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
+    show_brush: BoolProperty(default=True)
+    show_bridge: BoolProperty(default=False)
+    show_recon: BoolProperty(default=False)
+    show_projection: BoolProperty(default=False)
+    show_debris: BoolProperty(default=False)
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
@@ -608,7 +613,7 @@ class MRS_OT_export(bpy.types.Operator):
     bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
     def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
     def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.1',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
+        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.5.2',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
         with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
         return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
@@ -617,8 +622,8 @@ class MRS_PT_panel(bpy.types.Panel):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
         ja=s.language=='JA'
-        labels={"reference":"参照メッシュ","brush":"ブラシ","radius":"ブラシ半径","strength":"強さ","reach":"参照探索半径","follow":"追従度","preview":"曲面プレビュー","surface":"曲面計算","normal":"法線計算","smooth":"平滑化方式","extend":"延長方式","depth":"深さ維持方式","fixed":"固定深さ","recon_cell":"セルサイズ","recon_depth":"深さの集計","recon_smooth":"残差平滑化","recon_flip":"表裏反転","recon_holes":"穴埋め最大セル数","hole_margin":"投影範囲の拡縮（px）"}
-        choices={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最近傍","Weighted":"加重平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離維持型","Distance":"距離加重","ARAP":"ARAP（未実装）","Edge constraints":"辺長制約","Per vertex":"頂点ごと","Local mean":"局所平均","Boundary interpolation":"境界補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
+        labels={"reference":"参照メッシュ","brush":"ブラシ","radius":"ブラシ半径","strength":"強さ","reach":"参照先を探す半径","follow":"追従の強さ","preview":"曲面プレビュー","surface":"曲面計算","normal":"法線計算","smooth":"滑らかにする方法","extend":"延長方式","depth":"深さを保つ方法","fixed":"固定深さ","recon_cell":"セルサイズ","recon_depth":"深さの計算方法","recon_smooth":"深さのばらつきを滑らかにする","recon_flip":"表裏反転","recon_holes":"穴埋め最大セル数","hole_margin":"投影範囲の拡大・縮小（px）"}
+        choices={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最も近い点","Weighted":"重み付き平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離を保つ","Distance":"距離による重み付け","ARAP":"ARAP（未実装）","Edge constraints":"辺の長さを保つ","Per vertex":"頂点ごと","Local mean":"周辺の平均","Boundary interpolation":"境界から補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
         def tr(en,jp): return jp if ja else en
         def prop(layout,k):
             if ja and k in ('brush','surface','normal','smooth','extend','depth','recon_depth'):
@@ -626,41 +631,53 @@ class MRS_PT_panel(bpy.types.Panel):
                 row.menu('MRS_MT_'+k,text=choices.get(getattr(s,k),getattr(s,k)))
             elif ja: layout.prop(s,k,text=labels.get(k,k))
             else: layout.prop(s,k)
-        prop(l,'reference'); prop(l,'brush')
-        for k in ['radius','strength','reach','follow','preview']: prop(l,k)
-        if s.brush!='Offset' or s.normal=='Surface': prop(l,'surface')
-        if s.brush=='Offset': prop(l,'normal')
-        if s.brush=='Smooth': prop(l,'smooth')
-        if s.brush=='Extend':
-            prop(l,'extend'); prop(l,'depth')
-            if s.depth=='Fixed': prop(l,'fixed')
-        if s.surface=='Poisson' or s.extend=='ARAP': l.label(text=tr('Poisson / ARAP: not implemented','ポアソン・ARAP：未実装'),icon='INFO')
-        l.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
-        l.operator('mrs.brush',text=tr('Reference brush session','参照ブラシ開始'))
-        l.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
-        box=l.box(); box.label(text=tr('Mesh Bridge','メッシュブリッジ'))
-        box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
-        box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
-        box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面生成'))
-        box=l.box(); box.label(text=tr('Surface Reconstruction','表面再構築'))
-        box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
-        for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
-        box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
-        box=l.box(); box.label(text=tr('Mesh-to-mesh projection','別メッシュ投影'))
-        box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
-        box.operator('mrs.projection_boundary',text=tr('Select non-manifold boundaries','非多様体境界を選択'))
-        box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
-        prop(box,'hole_margin')
-        box.operator('mrs.project_hole',text=tr('Preview projection','投影範囲プレビュー')).preview_only=True
-        box.operator('mrs.projection_clear',text=tr('Clear preview','プレビュー解除'))
-        box.operator('mrs.project_hole',text=tr('Apply mask projection','マスク投影を確定')).preview_only=False
-        box=l.box(); box.label(text=tr('Floating debris removal','浮遊ゴミ除去'))
-        box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
-        if not s.debris_all:
-            box.prop(s,'debris_faces',text=tr('Maximum faces','最大面数'))
-            box.prop(s,'debris_area',text=tr('Maximum area (0 = off)','最大面積（0＝無効）'))
-        box.operator('mrs.debris',text=tr('Preview debris mask','削除候補をマスク表示')).remove=False
-        box.operator('mrs.debris',text=tr('Delete previewed debris','確認済みのゴミを削除')).remove=True
+        def section(key,en,jp):
+            box=l.box()
+            row=box.row()
+            opened=getattr(s,'show_'+key)
+            row.prop(s,'show_'+key,text=tr(en,jp),icon='TRIA_DOWN' if opened else 'TRIA_RIGHT',emboss=False)
+            return box.column() if opened else None
+        box=section('brush','Reference Brush','参照ブラシ')
+        if box is not None:
+            prop(box,'reference'); prop(box,'brush')
+            for k in ['radius','strength','reach','follow','preview']: prop(box,k)
+            if s.brush!='Offset' or s.normal=='Surface': prop(box,'surface')
+            if s.brush=='Offset': prop(box,'normal')
+            if s.brush=='Smooth': prop(box,'smooth')
+            if s.brush=='Extend':
+                prop(box,'extend'); prop(box,'depth')
+                if s.depth=='Fixed': prop(box,'fixed')
+            if s.surface=='Poisson' or s.extend=='ARAP': box.label(text=tr('Poisson / ARAP: not implemented','ポアソン・ARAP：未実装'),icon='INFO')
+            box.label(text=tr('Object Mode; Enter to commit','オブジェクトモード・Enterで確定'))
+            box.operator('mrs.brush',text=tr('Reference brush session','参照ブラシ開始'))
+            box.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
+        box=section('bridge','Mesh Bridge','メッシュブリッジ')
+        if box is not None:
+            box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
+            box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
+            box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
+        box=section('recon','Surface Reconstruction','表面の再構築')
+        if box is not None:
+            box.label(text=tr('Select patch in Edit Mode first','編集モードで範囲を選択'))
+            for k in ['recon_cell','recon_depth','recon_smooth','recon_flip','recon_holes']: prop(box,k)
+            box.operator('mrs.reconstruct',text=tr('Build surface preview','表面プレビュー生成'))
+        box=section('projection','Mesh-to-mesh projection','別メッシュへの投影')
+        if box is not None:
+            box.prop(s,'projection_source',text=tr('Source mesh','投影元メッシュ'))
+            box.operator('mrs.projection_boundary',text=tr('Select non-manifold boundaries','非多様体境界を選択'))
+            box.prop(s,'projection_target',text=tr('Target mesh','投影先メッシュ'))
+            prop(box,'hole_margin')
+            box.operator('mrs.project_hole',text=tr('Preview projection','投影範囲プレビュー')).preview_only=True
+            box.operator('mrs.projection_clear',text=tr('Clear preview','プレビュー解除'))
+            box.operator('mrs.project_hole',text=tr('Apply mask projection','マスク投影を確定')).preview_only=False
+        box=section('debris','Floating debris removal','浮遊ゴミの除去')
+        if box is not None:
+            box.prop(s,'debris_all',text=tr('Keep largest only','最大メッシュのみ残す'))
+            if not s.debris_all:
+                box.prop(s,'debris_faces',text=tr('Maximum faces','ゴミ1個あたりの最大面数'))
+                box.prop(s,'debris_area',text=tr('Maximum area (0 = off)','最大面積（0で無効）'))
+            box.operator('mrs.debris',text=tr('Preview debris mask','削除候補をマスク表示')).remove=False
+            box.operator('mrs.debris',text=tr('Delete previewed debris','確認済みのゴミを削除')).remove=True
 
 
 class MRS_OT_enum_choice(bpy.types.Operator):
@@ -675,7 +692,7 @@ class MRS_OT_enum_choice(bpy.types.Operator):
 
 def make_choice_menu(key):
     def draw(self,c):
-        labels={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最近傍","Weighted":"加重平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離維持型","Distance":"距離加重","ARAP":"ARAP（未実装）","Edge constraints":"辺長制約","Per vertex":"頂点ごと","Local mean":"局所平均","Boundary interpolation":"境界補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
+        labels={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最も近い点","Weighted":"重み付き平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離を保つ","Distance":"距離による重み付け","ARAP":"ARAP（未実装）","Edge constraints":"辺の長さを保つ","Per vertex":"頂点ごと","Local mean":"周辺の平均","Boundary interpolation":"境界から補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
         for item in c.scene.mrs.bl_rna.properties[key].enum_items:
             op=self.layout.operator('mrs.enum_choice',text=labels.get(item.identifier,item.name))
             op.key=key; op.value=item.identifier
