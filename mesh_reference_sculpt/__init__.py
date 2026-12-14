@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,19,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,20,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -34,6 +34,11 @@ class MRSSettings(bpy.types.PropertyGroup):
     projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5)
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    bridge_a_data: StringProperty(default='')
+    bridge_b_data: StringProperty(default='')
+    bridge_smooth: IntProperty(default=0,min=0,max=10)
     bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
     debris_faces: IntProperty(name='Maximum faces',default=100,min=0)
     debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0)
@@ -1215,6 +1220,274 @@ class MRS_OT_bridge(bpy.types.Operator):
         else: return {'PASS_THROUGH'}
         self.area.tag_redraw(); return {'RUNNING_MODAL'}
 
+
+def bridge_chain_data(ob, edges):
+    """Order a connected boundary chain according to the existing face winding."""
+    import bmesh
+    bm=bmesh.from_edit_mesh(ob.data)
+    bm.verts.index_update()
+    adj={}; directed=set()
+    for e in edges:
+        if not e.is_boundary:
+            raise ValueError('Select only open boundary edges / 開いた境界辺のみ選択してください')
+        a,b=(v.index for v in e.verts)
+        adj.setdefault(a,[]).append(b); adj.setdefault(b,[]).append(a)
+        loop=next(iter(e.link_loops))
+        directed.add((loop.vert.index,loop.link_loop_next.vert.index))
+    ends=[k for k,v in adj.items() if len(v)==1]
+    if any(len(v)>2 for v in adj.values()) or len(ends) not in (0,2):
+        raise ValueError('Select one unbranched boundary / 分岐のない境界線を1本選択してください')
+    closed=not ends
+    start=min(ends or list(adj))
+    order=[start]; seen={start}; prev=None; cur=start
+    while True:
+        nxt=[k for k in adj[cur] if k!=prev and k not in seen]
+        if not nxt: break
+        k=min(nxt); order.append(k); seen.add(k); prev,cur=cur,k
+    if len(order)!=len(adj) or (closed and start not in adj[cur]):
+        raise ValueError('Select a single connected chain / 連続する境界線を1本だけ選択してください')
+    pairs=list(zip(order,order[1:]+([order[0]] if closed else [])))
+    if all((b,a) in directed for a,b in pairs):
+        order.reverse()
+    elif not all((a,b) in directed for a,b in pairs):
+        raise ValueError('Inconsistent face orientation / 面の表裏をそろえてください')
+    bm.verts.ensure_lookup_table()
+    return dict(ids=order,closed=closed,coords=[list(bm.verts[i].co) for i in order],
+                counts=[len(bm.verts),len(bm.edges),len(bm.faces)])
+
+def bridge_read(ob, raw):
+    if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not raw:
+        raise ValueError('Register both boundaries, then use Object Mode / 両境界を登録してオブジェクトモードへ')
+    if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys:
+        raise ValueError('Apply modifiers or use raw mesh copies / モディファイア・シェイプキーのないメッシュを使用')
+    mesh=ob.data; d=json.loads(raw); ids=d['ids']
+    if d['counts']!=[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]:
+        raise ValueError('Topology changed; register again / メッシュ変更後は境界を再登録')
+    for k,co in zip(ids,d['coords']):
+        if (mesh.vertices[k].co-Vector(co)).length>1e-7:
+            raise ValueError('Boundary changed; register again / 境界を再登録')
+    # Check that the selected edges are still open and correctly oriented.
+    ne=len(mesh.edges); nl=len(mesh.loops)
+    ev=np.empty(ne*2,dtype=np.int32); mesh.edges.foreach_get('vertices',ev)
+    le=np.empty(nl,dtype=np.int32); mesh.loops.foreach_get('edge_index',le)
+    counts=np.bincount(le,minlength=ne)
+    pairs=list(zip(ids,ids[1:]+([ids[0]] if d['closed'] else [])))
+    want={tuple(sorted(pair)):pair for pair in pairs}
+    found={}
+    for i in np.flatnonzero(counts==1):
+        key=tuple(sorted(map(int,ev[2*i:2*i+2])))
+        if key in want: found[int(i)]=want[key]
+    if len(found)!=len(want): raise ValueError('Boundary no longer open / 境界が変化しました。再登録してください')
+    lv=np.empty(nl,dtype=np.int32); mesh.loops.foreach_get('vertex_index',lv)
+    starts=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_start',starts)
+    selected=np.isin(le,np.fromiter(found,dtype=np.int32))
+    for j in np.flatnonzero(selected):
+        f=int(np.searchsorted(starts,j,side='right')-1)
+        end=int(starts[f+1]) if f+1<len(starts) else nl
+        nxt=j+1 if j+1<end else int(starts[f])
+        if (int(lv[j]),int(lv[nxt]))!=found[int(le[j])]:
+            raise ValueError('Face winding changed; register again / 面の表裏変更後は再登録')
+    if ob.matrix_world.to_3x3().determinant()<0: ids=list(reversed(ids))
+    return ids,d['closed'],[ob.matrix_world@mesh.vertices[i].co for i in ids]
+
+def bridge_strip(a,b,closed,offset,smooth_steps):
+    """Zipper along arc length; input B is already in opposite winding."""
+    na,nb=len(a),len(b)
+    if closed:
+        start=min(range(nb),key=lambda j:(a[0]-b[j]).length_squared)
+        start=(start+offset)%nb
+        b_order=list(range(start,nb))+list(range(start))
+    else:
+        b_order=list(range(nb))
+        same=(a[0]-b[0]).length+(a[-1]-b[-1]).length
+        reverse=(a[0]-b[-1]).length+(a[-1]-b[0]).length
+        if reverse+1e-7<same*.65:
+            raise ValueError('Boundary directions disagree; check face orientation / 面の表裏を確認してください')
+    bi=b_order+([b_order[0]] if closed else [])
+    ai=list(range(na))+([0] if closed else [])
+    coords=list(a)+list(b)
+    def arc(seq):
+        ds=[0.]
+        for x,y in zip(seq,seq[1:]): ds.append(ds[-1]+(coords[x]-coords[y]).length)
+        if ds[-1]<=1e-12: raise ValueError('Zero length boundary / 境界長がゼロです')
+        return [v/ds[-1] for v in ds]
+    bi=[na+x for x in bi]; aa,bb=arc(ai),arc(bi)
+    i=j=0; faces=[]
+    while i<len(ai)-1 or j<len(bi)-1:
+        take_a=j==len(bi)-1 or (i<len(ai)-1 and aa[i+1]<bb[j+1])
+        if i<len(ai)-1 and j<len(bi)-1 and abs(aa[i+1]-bb[j+1])<1e-8:
+            take_a=(coords[ai[i+1]]-coords[bi[j]]).length_squared <= (coords[ai[i]]-coords[bi[j+1]]).length_squared
+        if take_a:
+            faces.append((ai[i+1],ai[i],bi[j])); i+=1
+        else:
+            faces.append((ai[i],bi[j],bi[j+1])); j+=1
+    # Add midpoint vertices only along cross-seam edges; never split measured boundary edges.
+    if smooth_steps:
+        mids={}; refined=[]
+        def midpoint(x,y):
+            key=tuple(sorted((x,y)))
+            if key not in mids:
+                mids[key]=len(coords); coords.append((coords[x]+coords[y])*.5)
+            return mids[key]
+        for t in faces:
+            for k in range(3):
+                x,y,z=t[k],t[(k+1)%3],t[(k+2)%3]
+                if (x<na)==(y<na): break
+            u=midpoint(y,z); v=midpoint(z,x)
+            refined.extend([(x,y,u),(x,u,v),(v,u,z)])
+        faces=refined
+        adj=[set() for _ in coords]
+        for t in faces:
+            for x,y in zip(t,t[1:]+t[:1]): adj[x].add(y); adj[y].add(x)
+        for _ in range(smooth_steps):
+            new=list(coords)
+            for k in range(na+nb,len(coords)):
+                ns=adj[k]
+                if ns: new[k]=coords[k]*.5+sum((coords[x] for x in ns),Vector((0,0,0)))*(.5/len(ns))
+            coords=new
+    for x,y,z in faces:
+        e1=coords[y]-coords[x]; e2=coords[z]-coords[x]
+        if e1.cross(e2).length_squared<=1e-24:
+            raise ValueError('Degenerate bridge; trim overlapping or coincident rims / 重複する境界を整理してください')
+    return coords,faces
+
+class MRS_OT_bridge_capture(bpy.types.Operator):
+    bl_idname='mrs.bridge_capture'
+    bl_label='Register boundary / 境界線登録'
+    bl_options={'REGISTER','UNDO'}
+    side: EnumProperty(items=[('A','ZEISS',''),('B','CT','')])
+    def execute(self,c):
+        import bmesh
+        ob=c.object; s=c.scene.mrs
+        if not ob or ob.type!='MESH' or ob.mode!='EDIT':
+            self.report({'ERROR'},'編集モードで境界辺を選択してください'); return {'CANCELLED'}
+        try:
+            bm=bmesh.from_edit_mesh(ob.data)
+            edges=[e for e in bm.edges if e.select and not e.hide]
+            if not edges: raise ValueError('Select boundary edges / 境界辺を選択してください')
+            data=bridge_chain_data(ob,edges)
+            other=s.bridge_b if self.side=='A' else s.bridge_a
+            if ob==other: raise ValueError('Use two separate meshes / 別のメッシュを指定してください')
+            if self.side=='A': s.bridge_a=ob; s.bridge_a_data=json.dumps(data)
+            else: s.bridge_b=ob; s.bridge_b_data=json.dumps(data)
+            self.report({'INFO'},f'{self.side}: {len(data["ids"])} vertices / '+('Loop' if data['closed'] else 'Chain'))
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_bridge_clear(bpy.types.Operator):
+    bl_idname='mrs.bridge_clear'
+    bl_label='Clear boundaries / 境界登録解除'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; s.bridge_a=None; s.bridge_b=None; s.bridge_a_data=''; s.bridge_b_data=''
+        return {'FINISHED'}
+
+_bridge_preview_handlers=set()
+class MRS_OT_bridge_seam(bpy.types.Operator):
+    bl_idname='mrs.bridge_seam'
+    bl_label='Preview seam / 接合プレビュー'
+    bl_options={'REGISTER','UNDO','BLOCKING'}
+    def invoke(self,c,e):
+        s=c.scene.mrs
+        if not c.preferences.edit.use_global_undo or c.mode!='OBJECT' or c.area.type!='VIEW_3D':
+            self.report({'ERROR'},'Object Mode and Global Undo required / Object Mode・Global Undoが必要'); return {'CANCELLED'}
+        try:
+            self.a=s.bridge_a; self.b=s.bridge_b
+            if not self.a or not self.b or self.a==self.b: raise ValueError('Register two separate meshes / 別々のメッシュの境界を登録')
+            ia,ca,pa=bridge_read(self.a,s.bridge_a_data); ib,cb,pb=bridge_read(self.b,s.bridge_b_data)
+            if ca!=cb: raise ValueError('Both boundaries must be open chains or both closed loops / 両方を開いた線または閉じた輪にそろえてください')
+            self.ia=ia; self.ib=list(reversed(ib)); self.closed=ca
+            self.pa=pa; self.pb=list(reversed(pb)); self.offset=0; self.steps=s.bridge_smooth
+            self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW')
+            self.coords,self.faces=bridge_strip(self.pa,self.pb,ca,0,self.steps)
+            self.build_batches()
+            self.handle=bpy.types.SpaceView3D.draw_handler_add(self.draw,(),'WINDOW','POST_VIEW')
+            _bridge_preview_handlers.add(self.handle)
+            self.header(); c.window_manager.modal_handler_add(self); self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+    def build_batches(self):
+        self.shader=gpu.shader.from_builtin('UNIFORM_COLOR')
+        self.patch=batch_for_shader(self.shader,'TRIS',{'pos':self.coords},indices=self.faces)
+        edges=list({tuple(sorted((t[i],t[(i+1)%3]))) for t in self.faces for i in range(3)})
+        self.wire=batch_for_shader(self.shader,'LINES',{'pos':self.coords},indices=edges)
+        self.rims=[batch_for_shader(self.shader,'LINE_STRIP',{'pos':p+([p[0]] if self.closed else [])}) for p in (self.pa,self.pb)]
+    def header(self):
+        self.area.header_text_set(f'Bridge {len(self.faces)} triangles | Enter: confirm | Esc: cancel | Left/Right: loop offset {self.offset}')
+    def draw(self):
+        if bpy.context.area!=self.area: return
+        gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('LESS_EQUAL')
+        try:
+            self.shader.bind()
+            self.shader.uniform_float('color',(.1,.9,.45,.32)); self.patch.draw(self.shader)
+            self.shader.uniform_float('color',(.1,.9,.45,1)); self.wire.draw(self.shader)
+            for batch,col in zip(self.rims,((.1,.55,1,1),(1,.5,.1,1))):
+                self.shader.uniform_float('color',col); batch.draw(self.shader)
+        finally:
+            gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
+    def finish(self):
+        if self.handle in _bridge_preview_handlers:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); _bridge_preview_handlers.discard(self.handle)
+        self.area.header_text_set(None); self.area.tag_redraw()
+    def cancel(self,c): self.finish()
+    def commit(self,c):
+        # Revalidate before writing; a preview never edits the original meshes.
+        s=c.scene.mrs
+        ia,ca,pa=bridge_read(self.a,s.bridge_a_data); ib,cb,pb=bridge_read(self.b,s.bridge_b_data)
+        if ia!=self.ia or list(reversed(ib))!=self.ib or ca!=self.closed or cb!=self.closed or any((x-y).length>1e-7 for x,y in zip(pa,self.pa)) or any((x-y).length>1e-7 for x,y in zip(reversed(pb),self.pb)):
+            raise ValueError('Boundary changed during preview / 境界が変化しました')
+        # Build a separate joined mesh. Patch indices reuse actual boundary vertices.
+        a,b=self.a,self.b; nv=len(a.data.vertices); coords=[]; faces=[]; wires=[]
+        for ob,off in ((a,0),(b,nv)):
+            coords.extend(ob.matrix_world@v.co for v in ob.data.vertices)
+            flip=ob.matrix_world.to_3x3().determinant()<0
+            faces.extend(tuple(off+i for i in (list(p.vertices)[::-1] if flip else p.vertices)) for p in ob.data.polygons)
+            # Preserve loose edges as well as all original faces.
+            used=np.zeros(len(ob.data.edges),dtype=bool)
+            for loop in ob.data.loops: used[loop.edge_index]=True
+            wires.extend(tuple(off+i for i in ed.vertices) for ed in ob.data.edges if not used[ed.index])
+        first=len(faces); mapping=self.ia+[nv+k for k in self.ib]
+        n=len(mapping); mapping.extend(range(len(coords),len(coords)+len(self.coords)-n))
+        coords.extend(self.coords[n:])
+        faces.extend(tuple(mapping[i] for i in t) for t in self.faces)
+        mesh=bpy.data.meshes.new('MRS Joined mesh'); out=None
+        try:
+            mesh.from_pydata(coords,wires,faces); mesh.update()
+            if mesh.validate(verbose=False): raise ValueError('Invalid resulting mesh / 不正なメッシュを検出')
+            attr=mesh.attributes.new('mrs_bridge_patch','BOOLEAN','FACE')
+            vals=np.zeros(len(mesh.polygons),dtype=bool); vals[first:]=True; attr.data.foreach_set('value',vals)
+            out=bpy.data.objects.new('MRS Joined mesh',mesh); c.collection.objects.link(out)
+            out['mrs_bridge_faces']=len(self.faces)
+        except Exception:
+            if out: bpy.data.objects.remove(out,do_unlink=True)
+            if mesh.users==0: bpy.data.meshes.remove(mesh)
+            raise
+        for ob in c.selected_objects: ob.select_set(False)
+        out.select_set(True); c.view_layer.objects.active=out
+        # Hide originals locally so the new seam is easy to inspect.
+        for ob in (a,b):
+            if c.view_layer.objects.get(ob.name): ob.hide_set(True)
+    def modal(self,c,e):
+        if e.value!='PRESS': return {'PASS_THROUGH'}
+        if e.type in {'ESC','RIGHTMOUSE'}: self.finish(); return {'CANCELLED'}
+        if e.type in {'RET','NUMPAD_ENTER'}:
+            try:
+                self.commit(c); self.finish()
+                self.report({'INFO'},f'Joined with {len(self.faces)} triangles / 接合完了')
+                return {'FINISHED'}
+            except Exception as ex:
+                self.report({'ERROR'},str(ex)); self.finish(); return {'CANCELLED'}
+        if self.closed and e.type in {'LEFT_ARROW','RIGHT_ARROW'}:
+            offset=self.offset+(1 if e.type=='RIGHT_ARROW' else -1)
+            try:
+                self.coords,self.faces=bridge_strip(self.pa,self.pb,True,offset,self.steps)
+                self.offset=offset; self.build_batches(); self.header(); self.area.tag_redraw()
+            except Exception as ex: self.report({'WARNING'},str(ex))
+            return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -1230,6 +1503,19 @@ class MRS_PT_panel(bpy.types.Panel):
             return box.column() if opened else None
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
+            box.label(text=tr('Join two open boundaries','2つのメッシュの境界線を接合'))
+            for side,ob,raw in (('A',s.bridge_a,s.bridge_a_data),('B',s.bridge_b,s.bridge_b_data)):
+                label=('ZEISS' if side=='A' else 'CT')
+                row=box.row(); row.operator('mrs.bridge_capture',text=tr('Register '+label,label+'側の境界を登録')).side=side
+                if ob and raw:
+                    try: box.label(text=f'{ob.name}: {len(json.loads(raw)["ids"])} vertices')
+                    except Exception: box.label(text=tr('Register again','再登録してください'))
+            box.label(text=tr('Select edges in Edit Mode, preview in Object Mode','編集モードで辺を選択・Object Modeでプレビュー'))
+            box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','新規接合面の平滑化回数'))
+            box.operator('mrs.bridge_seam',text=tr('Preview and join (Enter)','接合プレビュー・Enterで確定'))
+            box.operator('mrs.bridge_clear',text=tr('Clear registered boundaries','境界登録を解除'))
+            box.separator()
+            box.label(text=tr('Legacy point patch','従来の点打ちパッチ'))
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
@@ -1272,7 +1558,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_PT_panel)
 def register():
     global _mask_draw
     _mask_draw=None
@@ -1283,5 +1569,7 @@ def unregister():
     if _mask_draw: bpy.types.SpaceView3D.draw_handler_remove(_mask_draw,'WINDOW'); _mask_draw=None
     _mask_sessions.clear()
     clear_projection_preview()
+    for h in list(_bridge_preview_handlers): bpy.types.SpaceView3D.draw_handler_remove(h,'WINDOW')
+    _bridge_preview_handlers.clear()
     del bpy.types.Scene.mrs
     for cls in reversed(classes):bpy.utils.unregister_class(cls)
