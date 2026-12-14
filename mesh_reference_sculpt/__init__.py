@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1447,7 +1447,7 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
             self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW')
             self.coords,self.faces=bridge_strip(self.pa,self.pb,ca,0,self.steps)
             self.build_batches()
-            self.handle=bpy.types.SpaceView3D.draw_handler_add(self.draw,(),'WINDOW','POST_VIEW')
+            self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW')
             _bridge_preview_handlers.add(self.handle)
             self.header(); c.window_manager.modal_handler_add(self); self.area.tag_redraw()
             return {'RUNNING_MODAL'}
@@ -1461,7 +1461,7 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
         self.rims=[batch_for_shader(self.shader,'LINE_STRIP',{'pos':p+([p[0]] if self.closed else [])}) for p in (self.pa,self.pb)]
     def header(self):
         self.area.header_text_set(f'Bridge {len(self.faces)} triangles | Enter: confirm | Esc: cancel | Left/Right: loop offset {self.offset}')
-    def draw(self):
+    def _draw_preview(self):
         if bpy.context.area!=self.area: return
         gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('LESS_EQUAL')
         try:
