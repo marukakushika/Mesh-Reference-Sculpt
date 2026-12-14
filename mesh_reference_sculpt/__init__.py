@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,28,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,29,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -27,10 +27,12 @@ class MRSSettings(bpy.types.PropertyGroup):
     provenance_color_ap: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.9,.55,.14),description='ZEISS修正後に追加・変形されたと推定する面の色')
     provenance_color_bp: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.83,.25,.40),description='CT修正後に追加・変形されたと推定する面の色')
     provenance_color_unknown: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.45,.45,.45),description='修正後2メッシュのどちらにも対応しない面、または由来が曖昧な面の色')
-    provenance_tolerance: FloatProperty(default=.05,min=.000001,precision=5,description='修正前と修正後の面を同一形状とみなす最大距離。ワールド座標単位')
-    provenance_match: FloatProperty(default=.1,min=.000001,precision=5,description='最終メッシュと修正後メッシュの対応を認める最大距離。ワールド座標単位')
-    provenance_tie: FloatProperty(default=.005,min=0,precision=5,description='最終面からA修正後とB修正後までの距離差がこの値以下の場合は由来不明とする')
-    provenance_normal: FloatProperty(default=30,min=0,max=90,description='比較する面の法線の角度許容差（度）。表裏の反転だけでは形状変更とみなさない')
+    provenance_tolerance: FloatProperty(default=.05,min=.000001,precision=5,description="修正前の三角面までの最大距離。大きくすると小さな形状差を一致扱いにし、小さくすると微差も検出。変更後は再計算・再出力。単位：ワールド座標単位（mm固定ではない）")
+    provenance_match: FloatProperty(default=.1,min=.000001,precision=5,description="最終統合面をA'またはB'に対応させる最大距離。大きいほど離れた面も対応し、小さいほど不明が増えやすい。変更後は再出力。単位：ワールド座標単位（mm固定ではない）")
+    provenance_tie: FloatProperty(default=.005,min=0,precision=5,description="最終面とA'・B'の距離差の閾値。大きいほど由来不明を広く判定。0でも同距離なら不明。変更後は再出力。単位：ワールド座標単位（mm固定ではない）")
+    provenance_use_normals: BoolProperty(default=False,description='OFFは三角面までの距離のみ。ONは法線角度も比較する。位置が近くても角度差で修正扱いになる場合がある。変更後は再計算・再出力')
+    show_numeric_help: BoolProperty(default=True,description='数値の下に増減の効果を表示。OFFでもマウスオーバーで詳細を確認可能')
+    provenance_normal: FloatProperty(default=30,min=0,max=90,description="法線比較ON時の角度許容差（度）。大きいほど角度差を許容。表裏反転だけは区別しない。変更後は再計算・再出力")
     show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
     show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
@@ -53,55 +55,54 @@ class MRSSettings(bpy.types.PropertyGroup):
     guide_object: PointerProperty(type=bpy.types.Object,description="現在の推定表面ガイド")
     guide_boundary_data: StringProperty(default='',description="登録した穴の境界情報")
     guide_dirty: BoolProperty(default=True,description="推定面の再生成が必要かどうか")
-    guide_rings: IntProperty(default=5,min=1,max=30,update=lambda self,context:setattr(self,'guide_dirty',True),description="境界から実測面を何段たどって曲面推定に利用するか。大きいほど広い範囲を参照します")
-    guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True),description="穴の長辺方向の分割数。大きいほど細かい三角面になりますが計算が重くなります")
+    guide_rings: IntProperty(default=5,min=1,max=30,update=lambda self,context:setattr(self,'guide_dirty',True),description="境界から隣接頂点をたどる段数。増やすと広域の曲率を反映、小さくすると穴近傍を優先。広域が必ずしも正確とは限らない。推定面を再生成")
+    guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True),description="穴の長辺方向の分割数の目安。増やすと細かな三角面と負荷が増える。実測精度は上がらない。推定面を再生成")
     guide_visible: BoolProperty(default=True,description="推定面の半透明オーバーレイを表示・非表示にします")
     guide_color: FloatVectorProperty(subtype='COLOR',size=3,min=0,max=1,default=(.12,.85,.65),description="推定面ガイドの単色表示。信頼度ではありません")
-    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR',description="推定面の不透明度。小さいほどCTが透けて見えます")
+    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR',description="不透明度（0〜1、1で不透明）。大きいほど濃く、小さいほどCTが透ける。即時反映、形状・判定に影響なし")
     guide_xray: BoolProperty(default=True,description="CTの奥にある推定面も透過表示します")
     guide_wire: BoolProperty(default=False,description="推定面の三角形の辺を追加表示します")
     guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR',description="近傍・外側・内側のどのCT頂点を保護するか指定します")
-    guide_tolerance: FloatProperty(default=.15,min=0,precision=4,description="推定面から投影軸に沿った許容距離。ワールド座標単位")
-    guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面との対応を探す片側の最大距離。離れた裏面の巻き込みを減らします")
+    guide_tolerance: FloatProperty(default=.15,min=0,precision=4,description="推定面から投影軸に沿う許容距離。大きくすると近傍モードの保護帯が広がり、内外モードの保護開始位置は遠くなる。探索距離以下に設定しマスク再生成。単位：ワールド座標単位（mm固定ではない）")
+    guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面を探す片側の最大距離。大きいほど遠いCTも対応するが裏面を巻き込みやすい。マスク再生成。単位：ワールド座標単位（mm固定ではない）")
     guide_flip: BoolProperty(default=False,description="推定面の内側・外側の判定方向を反転します")
     guide_keep_mask: BoolProperty(default=False,description="ONなら既存マスクに追加。OFFなら対応範囲内を更新。範囲外は維持")
     orient_scope: EnumProperty(items=[('FULL','マスク内のみ / Full','全頂点がマスクされた面のみ'),('TOUCH','マスクに接する面も / Touch','1頂点でもマスクされた面を含む。マスク端の反転漏れ対策')],default='TOUCH',description='対象面の選択条件。マスク値0.5以上の頂点を含む面、または全頂点がマスクされた面を対象にします')
     show_orientation: BoolProperty(default=False,description="面の表裏をそろえる設定を展開します")
     show_debris: BoolProperty(default=False,description="連結成分のゴミ取り設定を展開します")
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO',description="投影対象の面の側を選択します")
-    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description="マスク境界の両側に追加する輪郭帯の段数。接合用の重なり代")
-    hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの境界点に対応するCT面を探す最大距離。ワールド座標単位")
-    hole_margin: FloatProperty(default=1,min=0,precision=4,description="境界限定時にCT表面に沿って広げる余白。ワールド座標単位")
-    hole_depth: FloatProperty(default=2,min=0,precision=4,description="境界とCTの対応面の距離上限。ワールド座標単位")
-    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="ZEISSの開いた境界からこの距離以内をゴミ除去から保護します。0でも境界自体を保護")
+    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description="マスク境界の両側に追加する隣接頂点段数。増やすと接合用重なり増。0で追加なし。穴境界限定モードの抽出時は追加しない。輪郭確認・抽出を再実行")
+    hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの穴境界点から近いCT三角面を探す最大距離。増やすとズレた面にも対応するが別の面を拾いやすい。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    hole_depth: FloatProperty(default=2,min=0,precision=4,description="ZEISS境界点とCT対応面の距離上限。増やすと遠い対応を許容。境界対応距離と両方有効なら小さい方が実質上限。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="ZEISS開口境界からの保護距離。大きいほど境界付近のCTを残す。0でも境界そのものは保護。ゴミ判定を再実行。単位：ワールド座標単位（mm固定ではない）")
     cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description="ONは強く逆向きの法線を持つCTを保護。OFFは向きに関係なく判定します。内壁の誤除去に注意",default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
     hole_limit_margin: BoolProperty(default=True,description="境界に沿う余白を有効にします")
     hole_limit_depth: BoolProperty(default=True,description="境界対応の奥行き制限を有効にします")
     limit_depth: BoolProperty(default=True,description="奥行き制限を有効にします")
-    max_depth: FloatProperty(default=5,min=0,precision=4,description="最大奥行き距離")
+    max_depth: FloatProperty(default=5,min=0,precision=4,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
     limit_lateral: BoolProperty(default=True,description="横方向の距離制限を有効にします")
-    max_lateral: FloatProperty(default=5,min=0,precision=4,description="最大横方向距離")
-    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの選択面とCTの対応を認める距離。ワールド座標単位")
-    base_mask_steps: IntProperty(default=3,min=1,max=100,description="標準マスク拡大・縮小の繰り返し段数")
+    max_lateral: FloatProperty(default=5,min=0,precision=4,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
+    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description="CT頂点からZEISS三角面までの最大距離。増やすと投影マスクが増え、反転後の残す候補は減る。投影からやり直す。単位：ワールド座標単位（mm固定ではない）")
+    base_mask_steps: IntProperty(default=3,min=1,max=100,description="標準マスクの拡大・縮小の繰り返し回数。増やすと一度に広く変化。実距離ではなくメッシュ密度依存。次の操作に反映")
     show_mask_region: BoolProperty(default=True,description="マスク範囲の表示")
-    boundary_width: FloatProperty(default=.05,min=.000001,description="境界線カーブの半径。実際の線幅はその2倍。ワールド座標単位")
-    projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20,description="投影対応を探索する最大距離")
-    projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5,description="投影範囲の余白。正で拡大、負で縮小")
-    projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5,description="投影面の奥行き許容差")
+    boundary_width: FloatProperty(default=.05,min=.000001,description="新規境界カーブの半径（直径は2倍）。増やすと太くなる。カーブを再生成。生成済みカーブの太さは別欄で即時調整。単位：ワールド座標単位（mm固定ではない）")
+    projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
+    projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5,description="旧クリッピングの投影輪郭の余白。正で拡大、負で縮小、0で余白なし。次の実行に反映。単位：ワールド座標単位（mm固定ではない）")
+    projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の基準ZEISS。選択範囲をCTへ投影します")
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の作業CT。アクティブにして使用します")
     bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ZEISS側の接合境界が登録されたメッシュ")
     bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="CT側の接合境界が登録されたメッシュ")
     bridge_a_data: StringProperty(default='',description="ZEISS側の登録境界情報")
     bridge_b_data: StringProperty(default='',description="CT側の登録境界情報")
-    bridge_smooth: IntProperty(default=0,min=0,max=10,description="接合部に追加する頂点だけを平滑化する回数。0は直接接合")
-    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="点打ちパッチの三角形の間隔")
-    debris_faces: IntProperty(name='Maximum faces',default=100,min=0,description="ゴミとみなす連結成分の最大面数")
-    debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0,description="ゴミとみなす連結成分の最大面積。0は無効")
+    bridge_smooth: IntProperty(default=0,min=0,max=10,description="0は直接接合。1以上で接合部を分割し追加頂点だけ平滑化。増やすほど滑らかになりやすい。元境界頂点は固定。次のプレビューに反映")
+    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="点打ちパッチの分割間隔の目安。小さいと面数増、大きいと粗くなる。分割上限あり。次のプレビューに反映。単位：ワールド座標単位（mm固定ではない）")
+    debris_faces: IntProperty(name='Maximum faces',default=100,min=0,description="旧連結成分除去の最大面数（枚）。大きいほど大きな小片も候補。面積条件が有効なら両方を満たす必要あり。次の判定に反映")
+    debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0,description="旧連結成分除去の最大面積（ワールド座標単位の二乗）。増やすと大きな小片も候補。0で面積条件無効。次の判定に反映")
     debris_all: BoolProperty(name='Keep largest component only',default=False,description="最大の連結成分以外をゴミとする")
 
     language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA',description="パネルの表示言語")
-    hole_margin: FloatProperty(name='Projection margin (px)', description='画面上の投影輪郭の余白（ピクセル）。正で拡大、負で縮小', default=0, min=-500, max=500)
+    hole_margin: FloatProperty(name='Boundary margin (world units)',default=0,min=0,max=500,precision=4,description="対応するCT境界からCTの辺に沿って広げる距離。増やすと連結探索起点が広がる。0で余白なし。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
 
 projection_preview={}
 def boundary_source_changed(s,c):
@@ -1703,6 +1704,12 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
         if c.area: c.area.tag_redraw()
         return {'FINISHED'}
 
+_NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠いCTも対応","hole_margin":"大きい＝CT辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近のCTを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
+def numeric_help(layout,s,key):
+    if s.show_numeric_help and s.language=='JA' and key in _NUMERIC_HINTS:
+        layout.label(text=_NUMERIC_HINTS[key])
+
+
 def draw_extraction_workflow(layout,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
@@ -1728,6 +1735,7 @@ def draw_extraction_workflow(layout,c):
         row.operator('mrs.select_reference',text=tr('Select entire reference','参照メッシュを全選択'))
     elif step==1:
         body.prop(s,'overlap_distance',text=tr('Overlap tolerance','投影許容距離'))
+        numeric_help(body,s,'overlap_distance')
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.overlap_mask',text=tr('Project mask','選択範囲を投影・マスク'))
     elif step==2:
@@ -1738,15 +1746,21 @@ def draw_extraction_workflow(layout,c):
         body.label(text=tr('All closed rims are detected automatically','全ての閉じた境界を自動取得'))
         body.prop(s,'show_boundary',text=tr('Common boundary tools in sidebar','共通の穴の境界メニュー'),toggle=True)
         body.prop(s,'hole_match',text=tr('Boundary match distance','境界対応距離'))
+        numeric_help(body,s,'hole_match')
         body.prop(s,'hole_limit_margin',text=tr('Limit margin','横幅制限'))
-        if s.hole_limit_margin: body.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
+        if s.hole_limit_margin:
+            body.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
+            numeric_help(body,s,'hole_margin')
         body.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
-        if s.hole_limit_depth: body.prop(s,'hole_depth',text=tr('Depth','奥行き'))
+        if s.hole_limit_depth:
+            body.prop(s,'hole_depth',text=tr('Depth','奥行き'))
+            numeric_help(body,s,'hole_depth')
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.hole_limit',text=tr('Limit to holes','境界基準でマスクを限定'))
         body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
     elif step==4:
         body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
+        numeric_help(body,s,'base_mask_steps')
         row=body.row(align=True)
         row.operator('mrs.native_mask_adjust',text=tr('Grow','拡大')).action='GROW'
         row.operator('mrs.native_mask_adjust',text=tr('Shrink','縮小')).action='SHRINK'
@@ -1757,12 +1771,14 @@ def draw_extraction_workflow(layout,c):
         body.label(text=tr('Keep sidebar open while editing','サイドバーを開いたまま手動修正'))
     elif step==5:
         body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
+        numeric_help(body,s,'extract_overlap_steps')
         body.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
         body.operator('mrs.review_mask',text=tr('Review masked','マスク側のみ表示')).action='MASKED'
         body.operator('mrs.review_mask',text=tr('Review unmasked','非マスク側確認')).action='UNMASKED'
         body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
     else:
         body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
+        numeric_help(body,s,'extract_overlap_steps')
         row=body.row(); row.scale_y=1.5
         row.operator('mrs.extract_mask',text=tr('Extract masked surface','マスク部分を抽出')).masked=True
         body.operator('mrs.extract_mask',text=tr('Extract unmasked surface','非マスク部分を抽出')).masked=False
@@ -1872,6 +1888,7 @@ def draw_cleanup_workflow(layout,c):
         body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','抽出済みの別メッシュを使用・Dyntopo OFF'))
     elif step==1:
         body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
+        numeric_help(body,s,'purge_boundary')
         body.prop(s,'cleanup_protect_normals',text=tr('Protect opposite-facing walls','反対向きの面を保護（法線）'))
         if not s.cleanup_protect_normals:
             body.label(text=tr('Check inner walls before output','内壁の誤除去に注意・出力前に確認'),icon='ERROR')
@@ -1882,6 +1899,7 @@ def draw_cleanup_workflow(layout,c):
         if cleanup_is_ready(s): body.label(text=tr('Keep mask available','残すマスクあり'),icon='CHECKMARK')
     elif step==2:
         body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
+        numeric_help(body,s,'base_mask_steps')
         row=body.row(align=True)
         for action,en,jp in (('GROW','Grow keep mask','残す範囲を拡大'),('SHRINK','Shrink keep mask','残す範囲を縮小')):
             op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.cleanup=True
@@ -2227,7 +2245,9 @@ def draw_guide_workflow(box,c):
     else: box.label(text=tr('Register one hole above','上で穴を1つ登録してください'),icon='INFO')
     box.label(text=tr('Generate in Object Mode','Object Modeで推定面を生成'))
     box.prop(s,'guide_rings',text=tr('Reference rings','周辺の参照範囲（段数）'))
+    numeric_help(box,s,'guide_rings')
     box.prop(s,'guide_resolution',text=tr('Resolution','推定面の細かさ'))
+    numeric_help(box,s,'guide_resolution')
     row=box.row(); row.enabled=bool(s.guide_source and s.guide_boundary_data)
     row.operator('mrs.guide_build',text=tr('Generate / update guide','推定面を生成・更新'))
     if guide_owned(s.guide_object):
@@ -2235,6 +2255,7 @@ def draw_guide_workflow(box,c):
         box.prop(s,'guide_visible',text=tr('Show guide','推定面を表示'))
         box.prop(s,'guide_color',text=tr('Color','色'))
         box.prop(s,'guide_alpha',text=tr('Opacity','不透明度'))
+        numeric_help(box,s,'guide_alpha')
         box.prop(s,'guide_xray',text=tr('Show through CT','CT越しにも表示'))
         box.prop(s,'guide_wire',text=tr('Wireframe','ワイヤー表示'))
         box.operator('mrs.guide_delete',text=tr('Delete guide','推定面を削除'))
@@ -2247,7 +2268,9 @@ def draw_guide_workflow(box,c):
     body.enabled=guide_owned(s.guide_object) and not s.guide_dirty
     body.prop(s,'guide_mask_mode',text=tr('Protect','マスクする範囲'))
     body.prop(s,'guide_tolerance',text=tr('Tolerance','許容距離'))
+    numeric_help(body,s,'guide_tolerance')
     body.prop(s,'guide_reach',text=tr('Max search distance','最大探索距離（片側）'))
+    numeric_help(body,s,'guide_reach')
     body.prop(s,'guide_flip',text=tr('Reverse inside/outside','内外の向きを反転'))
     body.prop(s,'guide_keep_mask',text=tr('Add to existing mask','既存マスクに追加'))
     body.label(text=tr('Outside guide footprint is unchanged','推定面の投影範囲外は変更しない'))
@@ -2257,6 +2280,7 @@ def draw_guide_workflow(box,c):
     for action,en,jp in (('GROW','Grow','拡大'),('SHRINK','Shrink','縮小'),('INVERT','Invert','反転')):
         op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.guide=True
     box.prop(s,'base_mask_steps',text=tr('Adjustment steps','拡大・縮小の段数'))
+    numeric_help(box,s,'base_mask_steps')
     row=box.row(); row.enabled=bool(s.guide_target and s.guide_target==c.object and not guide_owned(c.object))
     row.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=False
     box.label(text=tr('Use standard Sculpt brushes','標準スカルプトブラシで手動修正'))
@@ -2311,10 +2335,12 @@ def draw_boundary_tools(box,c):
     if s.show_boundary_curve:
         sub.prop(s,'boundary_curve_scope',text=tr('Scope','対象範囲'))
         sub.prop(s,'boundary_width',text=tr('Line thickness (radius)','線の太さ（半径）'))
+        numeric_help(sub,s,'boundary_width')
         sub.operator('mrs.boundary_curve',text=tr('Create / update curves','線カーブを生成・更新'))
         if boundary_curve_owned(s.boundary_curve_object):
             ob=s.boundary_curve_object
             sub.prop(ob.data,'bevel_depth',text=tr('Current curve radius','生成済みカーブの太さ'))
+            if s.show_numeric_help and ja: sub.label(text='大きい＝太い線・即時反映')
             sub.prop(ob,'color',text=tr('Object color','オブジェクト色'))
             row=sub.row(align=True)
             for action,en,jp in (('SHOW','Show','表示'),('HIDE','Hide','非表示'),('DELETE','Delete','削除')):
@@ -2365,7 +2391,7 @@ def provenance_error(tree,samples,normal,limit,cosine):
     maximum=0.
     for pt in samples:
         q,n,index,d=tree.find_nearest(Vector(pt),limit)
-        if q is None or n is None or abs(n.dot(normal))<cosine:
+        if q is None or (cosine is not None and (n is None or abs(n.dot(normal))<cosine)):
             return float('inf')
         maximum=max(maximum,d)
     return maximum
@@ -2412,7 +2438,7 @@ class MRS_OT_provenance_generate(bpy.types.Operator):
             if any(o is None for o in inputs): raise ValueError('修正前後の4メッシュを登録してください')
             if len(set(o.as_pointer() for o in inputs))!=4: raise ValueError('4つの別オブジェクトを指定してください')
             tol=float(s.provenance_tolerance); match=float(s.provenance_match)
-            tie=float(s.provenance_tie); cosine=math.cos(math.radians(s.provenance_normal))
+            tie=float(s.provenance_tie); cosine=math.cos(math.radians(s.provenance_normal)) if s.provenance_use_normals else None
             yield 2,'Reading original surfaces'
             ax,at=provenance_read(inputs[0]); bx,bt=provenance_read(inputs[1])
             a=provenance_tree(ax,at); b=provenance_tree(bx,bt)
@@ -2458,6 +2484,7 @@ class MRS_OT_provenance_generate(bpy.types.Operator):
             out['mrs_provenance_tolerance']=tol
             out['mrs_provenance_match']=match
             out['mrs_provenance_tie']=tie
+            out['mrs_provenance_use_normals']=bool(s.provenance_use_normals)
             out['mrs_provenance_normal_degrees']=float(s.provenance_normal)
             counts=np.bincount(labels,minlength=5)
             out['mrs_provenance_counts']=[int(x) for x in counts]
@@ -2604,7 +2631,7 @@ class MRS_OT_compare_calculate(bpy.types.Operator):
             parents=np.empty(len(tris),dtype=np.int32); mesh.loop_triangles.foreach_get('polygon_index',parents)
             labels=np.full(len(mesh.polygons),base,dtype=np.int32)
             valid=np.zeros(len(mesh.polygons),dtype=bool)
-            tol=float(s.provenance_tolerance); cosine=math.cos(math.radians(s.provenance_normal))
+            tol=float(s.provenance_tolerance); cosine=math.cos(math.radians(s.provenance_normal)) if s.provenance_use_normals else None
             for i,t in enumerate(tris):
                 if i%1500==0: yield 15+78*i/max(1,len(tris)),f'Comparing {i}/{len(tris)}'
                 p=xyz[t]; n=np.cross(p[1]-p[0],p[2]-p[0]); norm=float(np.linalg.norm(n))
@@ -2628,6 +2655,8 @@ class MRS_OT_compare_calculate(bpy.types.Operator):
             ob['mrs_comparison_reference']=orig.name
             ob['mrs_comparison_pair']=s.compare_pair
             ob['mrs_comparison_tolerance']=tol
+            ob['mrs_comparison_use_normals']=bool(s.provenance_use_normals)
+            ob['mrs_comparison_normal_degrees']=float(s.provenance_normal)
             ob['mrs_comparison_counts']=[int(x) for x in np.bincount(labels,minlength=5)]
             compare_colors(ob,s); compare_show(c,s,ob)
             self.report({'INFO'},f'一致: {int(np.sum(labels==base))} / 差分: {int(np.sum(labels==changed))} / 不明: {int(np.sum(labels==4))}')
@@ -2716,7 +2745,11 @@ def draw_provenance(box,c):
             entry('provenance_b','provenance_color_b','Original','CT原本')
             entry('provenance_bp','provenance_color_bp','Working','CT作業中')
         box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
-        box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線角度許容差（度）'))
+        numeric_help(box,s,'provenance_tolerance')
+        box.prop(s,'provenance_use_normals',text=tr('Also compare normals','法線角度も比較する'))
+        if s.provenance_use_normals:
+            box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線角度許容差（度）'))
+            numeric_help(box,s,'provenance_normal')
         box.prop(s,'provenance_color_unknown',text=tr('Unknown','不明の色'))
         row=box.row(); row.scale_y=1.4
         row.operator('mrs.compare_calculate',text=tr('Calculate / update difference','差分を計算・更新'))
@@ -2739,10 +2772,16 @@ def draw_provenance(box,c):
         box.prop(s,'provenance_final',text=tr('Final (optional)','最終統合メッシュ（任意）'))
         box.prop(s,'provenance_color_unknown',text=tr('Unknown / seam','不明・接合部の色'))
         box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
-        box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線の角度許容差（度）'))
+        numeric_help(box,s,'provenance_tolerance')
+        box.prop(s,'provenance_use_normals',text=tr('Also compare normals','法線角度も比較する'))
+        if s.provenance_use_normals:
+            box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線の角度許容差（度）'))
+            numeric_help(box,s,'provenance_normal')
         if s.provenance_final:
             box.prop(s,'provenance_match',text=tr('Final match distance','最終面の対応距離'))
+            numeric_help(box,s,'provenance_match')
             box.prop(s,'provenance_tie',text=tr('Ambiguity distance','由来の曖昧判定距離'))
+            numeric_help(box,s,'provenance_tie')
         else: box.label(text=tr('Combines objects without welding','修正後2メッシュを結合（溶接なし）'),icon='INFO')
         box.label(text=tr('Output requires all four meshes','統合出力には4メッシュが必要'))
         row=box.row(); row.scale_y=1.4
@@ -2771,6 +2810,7 @@ class MRS_PT_panel(bpy.types.Panel):
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
+        l.prop(s,'show_numeric_help',text='数値の説明を表示' if s.language=='JA' else 'Show numeric help')
         ja=s.language=='JA'
         def tr(en,jp): return jp if ja else en
         def section(key,en,jp):
@@ -2792,11 +2832,13 @@ class MRS_PT_panel(bpy.types.Panel):
                     except Exception: box.label(text=tr('Register again','再登録してください'))
             box.label(text=tr('Select edges in Edit Mode, preview in Object Mode','編集モードで辺を選択・Object Modeでプレビュー'))
             box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','新規接合面の平滑化回数'))
+            numeric_help(box,s,'bridge_smooth')
             box.operator('mrs.bridge_seam',text=tr('Preview and join (Enter)','接合プレビュー・Enterで確定'))
             box.operator('mrs.bridge_clear',text=tr('Clear registered boundaries','境界登録を解除'))
             box.separator()
             box.label(text=tr('Legacy point patch','従来の点打ちパッチ'))
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
+            numeric_help(box,s,'bridge_spacing')
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
         row=l.row(); row.scale_y=1.5
