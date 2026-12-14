@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,23,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,24,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -12,7 +12,12 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_bridge: BoolProperty(default=False)
     show_projection: BoolProperty(default=False)
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'})
-    workflow_step: IntProperty(default=0,min=0,max=7,options={'SKIP_SAVE'})
+    workflow_step: IntProperty(default=0,min=0,max=6,options={'SKIP_SAVE'})
+    show_boundary: BoolProperty(default=False)
+    show_boundary_curve: BoolProperty(default=False)
+    show_guide_mask: BoolProperty(default=False)
+    boundary_curve_object: PointerProperty(type=bpy.types.Object)
+    boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL')
     cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'})
     cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'})
     cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
@@ -21,7 +26,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
     cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
     show_guide: BoolProperty(default=False)
-    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',update=lambda self,context:setattr(self,'guide_dirty',True))
+    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH' and not obj.get('mrs_surface_guide'),update=lambda self,context:boundary_source_changed(self,context))
     guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
     guide_object: PointerProperty(type=bpy.types.Object)
     guide_boundary_data: StringProperty(default='')
@@ -76,8 +81,15 @@ class MRSSettings(bpy.types.PropertyGroup):
     hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
 
 projection_preview={}
+def boundary_source_changed(s,c):
+    s.guide_boundary_data=''
+    s.guide_dirty=True
+    clear_projection_preview()
+    if c and c.area: c.area.tag_redraw()
+
 def clear_projection_preview():
     h=projection_preview.pop('handle',None)
+    projection_preview.clear()
     if h is not None: bpy.types.SpaceView3D.draw_handler_remove(h,'WINDOW')
 
 class MRS_OT_projection_clear(bpy.types.Operator):
@@ -116,27 +128,34 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
     bl_idname='mrs.projection_boundary'
     bl_label='Detect boundaries / 穴の境界を検出'
     def execute(self,c):
-        ref=c.scene.mrs.projection_source
-        if not ref or ref.type!='MESH' or ref.mode!='OBJECT':
-            self.report({'ERROR'},'投影元をオブジェクトモードにしてください / Source must be in Object Mode'); return {'CANCELLED'}
+        s=c.scene.mrs; ref=s.guide_source or s.projection_source
+        if not ref or ref.type!='MESH' or ref.mode!='OBJECT' or ref.get('mrs_surface_guide'):
+            self.report({'ERROR'},'基準メッシュをオブジェクトモードにしてください'); return {'CANCELLED'}
+        if not s.guide_source: s.guide_source=ref
         clear_projection_preview()
         loops=boundary_loops(ref.data)
         if not loops:
-            self.report({'WARNING'},'閉じた境界がありません / No closed boundaries'); return {'CANCELLED'}
+            self.report({'WARNING'},'閉じた境界がありません'); return {'CANCELLED'}
         lines=[]
         for loop in loops:
             for x,y in zip(loop,loop[1:]+loop[:1]):
                 lines.extend([ref.matrix_world@ref.data.vertices[x].co,ref.matrix_world@ref.data.vertices[y].co])
-        area=c.area
+        scene=c.scene
+        shader=gpu.shader.from_builtin('UNIFORM_COLOR')
+        batch=batch_for_shader(shader,'LINES',{'pos':lines})
         def draw():
-            if bpy.context.area!=area: return
-            sh=gpu.shader.from_builtin('UNIFORM_COLOR'); sh.bind()
-            sh.uniform_float('color',(1,.35,.05,1))
-            gpu.state.depth_test_set('LESS_EQUAL')
-            try: batch_for_shader(sh,'LINES',{'pos':lines}).draw(sh)
-            finally: gpu.state.depth_test_set('NONE')
+            ctx=bpy.context
+            if ctx.scene!=scene or not ctx.area or ctx.area.type!='VIEW_3D': return
+            try:
+                if ctx.scene.mrs.guide_source!=ref: return
+                shader.bind(); shader.uniform_float('color',(1,.35,.05,1))
+                gpu.state.depth_test_set('LESS_EQUAL')
+                try: batch.draw(shader)
+                finally: gpu.state.depth_test_set('NONE')
+            except (ReferenceError,RuntimeError): pass
         projection_preview['handle']=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_VIEW')
-        area.tag_redraw()
+        projection_preview['count']=len(loops)
+        if c.area: c.area.tag_redraw()
         self.report({'INFO'},f'閉じた境界 / Closed boundaries: {len(loops)}')
         return {'FINISHED'}
 
@@ -380,22 +399,64 @@ def mask_draw():
     finally:
         gpu.matrix.pop(); gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
 
+def boundary_curve_owned(ob):
+    return bool(ob and ob.type=='CURVE' and ob.get('mrs_common_boundary_curve')==1)
+
+def boundary_curve_remove(ob):
+    if not boundary_curve_owned(ob): return
+    data=ob.data; bpy.data.objects.remove(ob,do_unlink=True)
+    if not data.users: bpy.data.curves.remove(data)
+
 class MRS_OT_boundary_curve(bpy.types.Operator):
     bl_idname='mrs.boundary_curve'
-    bl_label='Create boundary display'
+    bl_label='Create boundary curve / 境界線カーブを作成'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
-        s=c.scene.mrs; ref=s.projection_source
-        if not ref or ref.mode!='OBJECT': return {'CANCELLED'}
-        loops=boundary_loops(ref.data)
-        if not loops: return {'CANCELLED'}
-        curve=bpy.data.curves.new('Mask boundary','CURVE'); curve.dimensions='3D'; curve.bevel_depth=s.boundary_width; curve.bevel_resolution=1
-        for loop in loops:
-            spline=curve.splines.new('POLY'); spline.points.add(len(loop)-1)
-            for p,i in zip(spline.points,loop): p.co=(*tuple(ref.matrix_world@ref.data.vertices[i].co),1)
-            spline.use_cyclic_u=True
-        ob=bpy.data.objects.new('Mask boundary',curve); c.collection.objects.link(ob); ob.show_in_front=True; ob.color=(1,.35,.05,1)
-        ob['mrs_boundary_display']=True
+        s=c.scene.mrs; ref=s.guide_source or s.projection_source
+        if not ref or ref.type!='MESH' or ref.mode!='OBJECT' or ref.get('mrs_surface_guide'):
+            self.report({'ERROR'},'基準メッシュをObject Modeにしてください'); return {'CANCELLED'}
+        curve=None; ob=None
+        try:
+            if not s.guide_source: s.guide_source=ref
+            if s.boundary_curve_scope=='ONE':
+                _,closed,pts=bridge_read(ref,s.guide_boundary_data)
+                if not closed: raise ValueError('閉じた穴を登録してください')
+                paths=[pts]
+            else:
+                paths=[[ref.matrix_world@ref.data.vertices[i].co for i in loop] for loop in boundary_loops(ref.data)]
+            if not paths: raise ValueError('閉じた境界がありません')
+            curve=bpy.data.curves.new('MRS Boundary Curves','CURVE')
+            curve.dimensions='3D'; curve.bevel_depth=s.boundary_width; curve.bevel_resolution=1
+            for path in paths:
+                spline=curve.splines.new('POLY'); spline.points.add(len(path)-1)
+                for p,co in zip(spline.points,path): p.co=(*tuple(co),1)
+                spline.use_cyclic_u=True
+            ob=bpy.data.objects.new('MRS Boundary Curves',curve); c.collection.objects.link(ob)
+            ob.show_in_front=True; ob.color=(1,.35,.05,1); ob.hide_render=True
+            ob['mrs_boundary_display']=True; ob['mrs_common_boundary_curve']=1
+            old=s.boundary_curve_object; s.boundary_curve_object=ob
+            boundary_curve_remove(old)
+            self.report({'INFO'},f'境界線カーブ: {len(paths)} 本')
+            return {'FINISHED'}
+        except Exception as ex:
+            if ob and s.boundary_curve_object!=ob: bpy.data.objects.remove(ob,do_unlink=True)
+            if curve and not curve.users: bpy.data.curves.remove(curve)
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_boundary_curve_manage(bpy.types.Operator):
+    bl_idname='mrs.boundary_curve_manage'
+    bl_label='Manage boundary curve / 境界線カーブの管理'
+    bl_options={'REGISTER','UNDO'}
+    action: EnumProperty(items=[('SHOW','Show',''),('HIDE','Hide',''),('DELETE','Delete','')])
+    def execute(self,c):
+        s=c.scene.mrs; ob=s.boundary_curve_object
+        if not boundary_curve_owned(ob): return {'CANCELLED'}
+        if self.action=='DELETE':
+            s.boundary_curve_object=None; boundary_curve_remove(ob)
+        elif c.view_layer.objects.get(ob.name):
+            ob.hide_set(self.action=='HIDE')
+        else: return {'CANCELLED'}
+        if c.area: c.area.tag_redraw()
         return {'FINISHED'}
 
 class MRS_OT_base_mask(bpy.types.Operator):
@@ -1565,7 +1626,6 @@ WORKFLOW_STEPS=(
     ('Mesh setup','メッシュの指定'),
     ('Project mask','マスクの投影'),
     ('Invert mask','マスク反転'),
-    ('Detect boundaries','非多様体境界の取得'),
     ('Limit to holes','境界基準でマスクを限定'),
     ('Adjust mask','マスクの微調整'),
     ('Review surfaces','抽出範囲の確認'),
@@ -1634,10 +1694,8 @@ def draw_extraction_workflow(layout,c):
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
     elif step==3:
-        row=body.row(); row.scale_y=1.4
-        row.operator('mrs.projection_boundary',text=tr('Detect boundaries','非多様体境界を取得'))
-        body.operator('mrs.projection_clear',text=tr('Hide boundary preview','境界線プレビュー解除'))
-    elif step==4:
+        body.label(text=tr('All closed rims are detected automatically','全ての閉じた境界を自動取得'))
+        body.prop(s,'show_boundary',text=tr('Common boundary tools in sidebar','共通の穴の境界メニュー'),toggle=True)
         body.prop(s,'hole_match',text=tr('Boundary match distance','境界対応距離'))
         body.prop(s,'hole_limit_margin',text=tr('Limit margin','横幅制限'))
         if s.hole_limit_margin: body.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
@@ -1646,7 +1704,7 @@ def draw_extraction_workflow(layout,c):
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.hole_limit',text=tr('Limit to holes','境界基準でマスクを限定'))
         body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
-    elif step==5:
+    elif step==4:
         body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
         row=body.row(align=True)
         row.operator('mrs.native_mask_adjust',text=tr('Grow','拡大')).action='GROW'
@@ -1656,7 +1714,7 @@ def draw_extraction_workflow(layout,c):
         body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
         body.label(text=tr('Standard Sculpt Mask brush works here','標準マスクブラシで手動調整'))
         body.label(text=tr('Close popup to edit in viewport','小窓を閉じても作業位置は保持'))
-    elif step==6:
+    elif step==5:
         body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
         body.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
         body.operator('mrs.review_mask',text=tr('Review masked','マスク側のみ表示')).action='MASKED'
@@ -2116,18 +2174,14 @@ class MRS_OT_guide_mask(bpy.types.Operator):
 def draw_guide_workflow(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    box.label(text=tr('1. Register a ZEISS hole','① ZEISSの穴を指定'))
-    box.prop(s,'guide_source',text=tr('Reference','基準メッシュ'))
-    box.label(text=tr('Edit Mode: select one closed rim','編集モードで閉じた境界辺を1つ選択'))
-    box.operator('mrs.guide_capture',text=tr('Register hole','穴の境界を登録'))
-    if s.guide_boundary_data:
-        try: box.label(text=tr('Registered vertices: ','登録済み頂点: ')+str(len(json.loads(s.guide_boundary_data)['ids'])))
-        except Exception: pass
-    box.separator()
-    box.label(text=tr('2. Estimate surface (Object Mode)','② 推定面を生成（Object Mode）'))
+    if s.guide_source and s.guide_boundary_data:
+        box.label(text=tr('Registered reference: ','登録済み基準: ')+s.guide_source.name,icon='CHECKMARK')
+    else: box.label(text=tr('Register one hole above','上で穴を1つ登録してください'),icon='INFO')
+    box.label(text=tr('Generate in Object Mode','Object Modeで推定面を生成'))
     box.prop(s,'guide_rings',text=tr('Reference rings','周辺の参照範囲（段数）'))
     box.prop(s,'guide_resolution',text=tr('Resolution','推定面の細かさ'))
-    box.operator('mrs.guide_build',text=tr('Generate / update guide','推定面を生成・更新'))
+    row=box.row(); row.enabled=bool(s.guide_source and s.guide_boundary_data)
+    row.operator('mrs.guide_build',text=tr('Generate / update guide','推定面を生成・更新'))
     if guide_owned(s.guide_object):
         if s.guide_dirty: box.label(text=tr('Settings changed: regenerate','設定変更済み・再生成してください'),icon='ERROR')
         box.prop(s,'guide_visible',text=tr('Show guide','推定面を表示'))
@@ -2137,7 +2191,8 @@ def draw_guide_workflow(box,c):
         box.prop(s,'guide_wire',text=tr('Wireframe','ワイヤー表示'))
         box.operator('mrs.guide_delete',text=tr('Delete guide','推定面を削除'))
     box.separator()
-    box.label(text=tr('3. Mask and edit CT','③ CTをマスクして手動修正'))
+    row=box.row(); row.prop(s,'show_guide_mask',text=tr('Mask and edit CT','推定面マスク・手動修正'),icon='TRIA_DOWN' if s.show_guide_mask else 'TRIA_RIGHT',emboss=False)
+    if not s.show_guide_mask: return
     box.prop(s,'guide_target',text=tr('Working CT','作業CT'))
     box.operator('mrs.guide_activate',text=tr('Activate CT for sculpt','CTをスカルプト対象にする'))
     body=box.column()
@@ -2158,6 +2213,67 @@ def draw_guide_workflow(box,c):
     row.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=False
     box.label(text=tr('Use standard Sculpt brushes','標準スカルプトブラシで手動修正'))
 
+
+class MRS_OT_boundary_for_extraction(bpy.types.Operator):
+    bl_idname='mrs.boundary_for_extraction'
+    bl_label='Use boundary reference for extraction / 面抽出の基準に使う'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ref=s.guide_source
+        if not ref or ref==s.projection_target:
+            self.report({'ERROR'},'別の基準メッシュを指定してください'); return {'CANCELLED'}
+        s.projection_source=ref
+        self.report({'INFO'},'面抽出の基準メッシュを設定しました')
+        return {'FINISHED'}
+
+class MRS_OT_boundary_clear_registration(bpy.types.Operator):
+    bl_idname='mrs.boundary_clear_registration'
+    bl_label='Clear registered hole / 穴の登録を解除'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; s.guide_boundary_data=''; s.guide_dirty=True
+        if c.area: c.area.tag_redraw()
+        return {'FINISHED'}
+
+def draw_boundary_tools(box,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    box.prop(s,'guide_source',text=tr('Reference mesh','基準メッシュ'))
+    if not s.guide_source and s.projection_source:
+        box.label(text=tr('Defaults to extraction reference','未指定時は面抽出の基準を使用'))
+    row=box.row(align=True)
+    row.operator('mrs.projection_boundary',text=tr('Detect / show','境界を取得・表示'))
+    row.operator('mrs.projection_clear',text=tr('Hide','非表示'))
+    if projection_preview.get('count') is not None:
+        box.label(text=tr('Detected loops: ','検出した穴: ')+str(projection_preview['count']))
+    row=box.row(); row.enabled=bool(s.guide_source and s.guide_source!=s.projection_target)
+    row.operator('mrs.boundary_for_extraction',text=tr('Use this reference for extraction','面抽出の基準に使う'))
+    box.separator()
+    box.label(text=tr('Register one hole (optional)','個別の穴を登録（必要時）'))
+    box.label(text=tr('Edit Mode: select one closed rim','編集モードで閉じた境界辺を1つ選択'))
+    box.operator('mrs.guide_capture',text=tr('Register selected hole','選択した穴の境界を登録'))
+    if s.guide_source and s.guide_boundary_data:
+        try: box.label(text=s.guide_source.name+' / '+str(len(json.loads(s.guide_boundary_data)['ids']))+tr(' vertices',' 頂点'),icon='CHECKMARK')
+        except Exception: box.label(text=tr('Register again','再登録してください'))
+        box.operator('mrs.boundary_clear_registration',text=tr('Clear registration','穴の登録を解除'))
+    sub=box.box()
+    sub.prop(s,'show_boundary_curve',text=tr('Boundary curves','境界線カーブ'),icon='TRIA_DOWN' if s.show_boundary_curve else 'TRIA_RIGHT',emboss=False)
+    if s.show_boundary_curve:
+        sub.prop(s,'boundary_curve_scope',text=tr('Scope','対象範囲'))
+        sub.prop(s,'boundary_width',text=tr('Line thickness (radius)','線の太さ（半径）'))
+        sub.operator('mrs.boundary_curve',text=tr('Create / update curves','線カーブを生成・更新'))
+        if boundary_curve_owned(s.boundary_curve_object):
+            ob=s.boundary_curve_object
+            sub.prop(ob.data,'bevel_depth',text=tr('Current curve radius','生成済みカーブの太さ'))
+            sub.prop(ob,'color',text=tr('Object color','オブジェクト色'))
+            row=sub.row(align=True)
+            for action,en,jp in (('SHOW','Show','表示'),('HIDE','Hide','非表示'),('DELETE','Delete','削除')):
+                row.operator('mrs.boundary_curve_manage',text=tr(en,jp)).action=action
+        sub.label(text=tr('Exact closed poly curves; no smoothing','実測境界をそのまま閉じたカーブにする'))
+    sub=box.box()
+    sub.prop(s,'show_guide',text=tr('Estimated surface guide','推定表面ガイド'),icon='TRIA_DOWN' if s.show_guide else 'TRIA_RIGHT',emboss=False)
+    if s.show_guide: draw_guide_workflow(sub,c)
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -2171,6 +2287,8 @@ class MRS_PT_panel(bpy.types.Panel):
             opened=getattr(s,'show_'+key)
             row.prop(s,'show_'+key,text=tr(en,jp),icon='TRIA_DOWN' if opened else 'TRIA_RIGHT',emboss=False)
             return box.column() if opened else None
+        box=section('boundary','Hole boundaries','穴の境界')
+        if box is not None: draw_boundary_tools(box,c)
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
             box.label(text=tr('Join two open boundaries','2つのメッシュの境界線を接合'))
@@ -2196,15 +2314,13 @@ class MRS_PT_panel(bpy.types.Panel):
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
         if s.cleanup_active: draw_cleanup_workflow(l,c)
-        box=section('guide','Estimated surface guide','推定表面ガイド')
-        if box is not None: draw_guide_workflow(box,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
