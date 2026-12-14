@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,23,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -20,6 +20,24 @@ class MRSSettings(bpy.types.PropertyGroup):
     cleanup_ready: BoolProperty(default=False,options={'SKIP_SAVE'})
     cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
     cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
+    show_guide: BoolProperty(default=False)
+    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',update=lambda self,context:setattr(self,'guide_dirty',True))
+    guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    guide_object: PointerProperty(type=bpy.types.Object)
+    guide_boundary_data: StringProperty(default='')
+    guide_dirty: BoolProperty(default=True)
+    guide_rings: IntProperty(default=5,min=1,max=30,update=lambda self,context:setattr(self,'guide_dirty',True))
+    guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True))
+    guide_visible: BoolProperty(default=True)
+    guide_color: FloatVectorProperty(subtype='COLOR',size=3,min=0,max=1,default=(.12,.85,.65))
+    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR')
+    guide_xray: BoolProperty(default=True)
+    guide_wire: BoolProperty(default=False)
+    guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR')
+    guide_tolerance: FloatProperty(default=.15,min=0,precision=4)
+    guide_reach: FloatProperty(default=2.,min=.000001,precision=4)
+    guide_flip: BoolProperty(default=False)
+    guide_keep_mask: BoolProperty(default=False)
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
@@ -845,9 +863,10 @@ class MRS_OT_native_mask_adjust(bpy.types.Operator):
     bl_label='Adjust protection mask'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
+    guide: BoolProperty(default=False)
     action: EnumProperty(items=[(k,k,'') for k in ('GROW','SHRINK','INVERT')])
     def execute(self,c):
-        s=c.scene.mrs; ob=s.cleanup_target if self.cleanup else s.projection_target
+        s=c.scene.mrs; ob=s.guide_target if self.guide else s.cleanup_target if self.cleanup else s.projection_target
         if self.cleanup and not cleanup_is_ready(s):
             self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
         if not ob or c.object!=ob or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting:
@@ -997,7 +1016,9 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             c.collection.objects.link(newob); newob.matrix_world=ob.matrix_world.copy()
             if not self.cleanup:
                 s.cleanup_source=s.projection_source; s.cleanup_target=newob; s.cleanup_ready=False
+                s.guide_target=newob
             else:
+                s.guide_target=newob
                 # Restore full visibility of the input after successful output.
                 clip_attribute(ob.data,'.hide_vert','POINT',np.zeros(len(ob.data.vertices),dtype=bool))
                 clip_attribute(ob.data,'.hide_poly','FACE',np.zeros(len(ob.data.polygons),dtype=bool))
@@ -1796,6 +1817,347 @@ class MRS_PT_cleanup_popup(bpy.types.Panel):
     def draw(self,c):
         draw_cleanup_workflow(self.layout,c)
 
+
+# Estimated surface guide: a local height-field fit, not a measured replacement.
+# Actual guide object is hidden/unselectable; a GPU overlay shows it in Solid/Sculpt.
+_guide_handler=None
+_guide_cache={}
+def guide_clear_cache(*args):
+    _guide_cache.clear()
+
+def guide_owned(ob):
+    return bool(ob and ob.type=='MESH' and ob.get('mrs_surface_guide')==1)
+
+def guide_draw():
+    c=bpy.context
+    if not c.scene or not hasattr(c.scene,'mrs') or not c.area or c.area.type!='VIEW_3D': return
+    s=c.scene.mrs; ob=s.guide_object
+    if not s.guide_visible or not guide_owned(ob): return
+    if not c.view_layer or not c.view_layer.objects.get(ob.name): return
+    try:
+        m=ob.data
+        key=(m.as_pointer(),len(m.vertices),len(m.polygons),tuple(v for row in ob.matrix_world for v in row))
+        if _guide_cache.get('key')!=key:
+            m.calc_loop_triangles()
+            coords=[ob.matrix_world@v.co for v in m.vertices]
+            tris=[tuple(t.vertices) for t in m.loop_triangles]
+            if not tris: return
+            shader=gpu.shader.from_builtin('UNIFORM_COLOR')
+            patch=batch_for_shader(shader,'TRIS',{'pos':coords},indices=tris)
+            wire=batch_for_shader(shader,'LINES',{'pos':coords},indices=[tuple(e.vertices) for e in m.edges])
+            _guide_cache.update(key=key,shader=shader,patch=patch,wire=wire)
+        sh=_guide_cache['shader']
+        gpu.state.blend_set('ALPHA')
+        gpu.state.depth_test_set('NONE' if s.guide_xray else 'LESS_EQUAL')
+        gpu.state.depth_mask_set(False)
+        try:
+            sh.bind(); sh.uniform_float('color',(*s.guide_color,s.guide_alpha)); _guide_cache['patch'].draw(sh)
+            if s.guide_wire:
+                sh.uniform_float('color',(*s.guide_color,min(1.,s.guide_alpha+.4))); _guide_cache['wire'].draw(sh)
+        finally:
+            gpu.state.depth_mask_set(True); gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
+    except (ReferenceError,RuntimeError,ValueError): guide_clear_cache()
+
+def guide_redraw(c):
+    for win in c.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type=='VIEW_3D': area.tag_redraw()
+
+def guide_fit(ref,raw,rings,resolution):
+    from mathutils.geometry import delaunay_2d_cdt
+    ids,closed,pts=bridge_read(ref,raw)
+    if not closed or len(ids)<3: raise ValueError('閉じた境界を1つ登録してください')
+    if len(ids)>30000: raise ValueError('境界が長すぎます（30000頂点まで）')
+    # Opposite to the existing face winding, so the guide normal follows the exterior.
+    ids=list(reversed(ids)); pts=list(reversed(pts))
+    rim=np.asarray(pts,dtype=np.float64)
+    origin=rim.mean(axis=0); centered=rim-origin
+    scale=float(np.max(np.linalg.norm(centered,axis=1)))
+    if scale<=1e-10: raise ValueError('境界が小さすぎます')
+    unit=centered/scale
+    _,sing,vh=np.linalg.svd(unit,full_matrices=False)
+    area_vector=np.cross(unit,np.roll(unit,-1,axis=0)).sum(axis=0)
+    if sing[1]<1e-6 or np.linalg.norm(area_vector)<1e-8: raise ValueError('境界を局所平面へ投影できません')
+    axis=vh[2].copy()
+    if axis@area_vector<0: axis=-axis
+    u=vh[0]; v=np.cross(axis,u)
+    frame=np.column_stack((u,v,axis))
+    rim3=unit@frame; xy=rim3[:,:2]
+    # Collect topological rings from the ZEISS surface, not arbitrary nearby inner walls.
+    mesh=ref.data
+    edges=np.empty(len(mesh.edges)*2,dtype=np.int32); mesh.edges.foreach_get('vertices',edges)
+    edges=edges.reshape(-1,2)
+    seen=np.zeros(len(mesh.vertices),dtype=bool); seen[ids]=True
+    front=seen.copy()
+    for _ in range(rings):
+        hit0=front[edges[:,0]]; hit1=front[edges[:,1]]
+        nxt=np.unique(np.concatenate((edges[hit0,1],edges[hit1,0])))
+        nxt=nxt[~seen[nxt]]
+        if not len(nxt): break
+        front.fill(False); front[nxt]=True; seen[nxt]=True
+    sample_ids=np.flatnonzero(seen)
+    if len(sample_ids)>40000: sample_ids=sample_ids[np.linspace(0,len(sample_ids)-1,40000,dtype=int)]
+    sample=np.asarray([ref.matrix_world@mesh.vertices[int(i)].co for i in sample_ids],dtype=np.float64)
+    sample=((sample-origin)/scale)@frame
+    def design(p,quad):
+        x,y=p[:,0],p[:,1]
+        cols=[np.ones(len(p)),x,y]
+        if quad: cols.extend((x*x,x*y,y*y))
+        return np.column_stack(cols)
+    # Robust least squares; plane fallback if there is not enough surrounding data.
+    quad=True
+    A=design(sample,True)
+    if len(sample)<6 or np.linalg.matrix_rank(A)<6 or np.linalg.cond(A)>1e7:
+        quad=False; A=design(sample,False)
+    if np.linalg.matrix_rank(A)<3: raise ValueError('周囲の実測面が不足しています')
+    z=sample[:,2]; weights=np.ones(len(z))
+    for _ in range(5):
+        root=np.sqrt(weights); coeff=np.linalg.lstsq(A*root[:,None],z*root,rcond=None)[0]
+        res=z-A@coeff; sigma=max(1e-6,1.4826*np.median(np.abs(res-np.median(res))))
+        weights=np.minimum(1.,1.5*sigma/np.maximum(np.abs(res),1e-12))
+    # Constrained Delaunay triangulation: exact rim plus a regular interior sampling.
+    # The face constraint restricts output to the projected polygon.
+    lo=xy.min(axis=0); hi=xy.max(axis=0); spacing=float(max(hi-lo))/resolution
+    if spacing<1e-9: raise ValueError('境界の投影が小さすぎます')
+    inputs=[Vector(tuple(p)) for p in xy]
+    for x in np.arange(lo[0]+spacing*.5,hi[0],spacing):
+        for y in np.arange(lo[1]+spacing*.5,hi[1],spacing):
+            inputs.append(Vector((float(x),float(y))))
+    nr=len(xy)
+    vs,es,fs,orig_v,orig_e,orig_f=delaunay_2d_cdt(inputs,[],[list(range(nr))],1,1e-8,True)
+    faces=[tuple(f) for f,parents in zip(fs,orig_f) if len(f)==3 and 0 in parents]
+    if not faces: raise ValueError('穴の内部を三角形化できません')
+    # Reject folds/self-intersections/merged rim vertices rather than silently invent a shape.
+    rim_map={}
+    for i,parents in enumerate(orig_v):
+        keys=[k for k in parents if k<nr]
+        if len(keys)>1: raise ValueError('境界の投影が重なっています。より局所的な穴を使用してください')
+        if keys: rim_map[keys[0]]=i
+    if len(rim_map)!=nr: raise ValueError('投影境界を維持できません')
+    counts={}
+    for f in faces:
+        for x,y in zip(f,f[1:]+f[:1]):
+            k=tuple(sorted((x,y))); counts[k]=counts.get(k,0)+1
+    expected={tuple(sorted((rim_map[i],rim_map[(i+1)%nr]))) for i in range(nr)}
+    if {k for k,n in counts.items() if n==1}!=expected or any(n>2 for n in counts.values()):
+        raise ValueError('穴が折れ曲がっているか投影が交差しています')
+    used=sorted({i for f in faces for i in f}); remap={k:i for i,k in enumerate(used)}
+    xy_out=np.asarray([vs[i] for i in used],dtype=np.float64)
+    faces=[tuple(remap[k] for k in f) for f in faces]
+    fixed=np.zeros(len(used),dtype=bool); residual=np.zeros(len(used),dtype=np.float64)
+    zfit=design(xy_out,quad)@coeff
+    for i,k in rim_map.items():
+        j=remap[k]; fixed[j]=True; xy_out[j]=xy[i]; residual[j]=rim3[i,2]-zfit[j]
+    # Harmonic correction propagates rim height residuals without moving the rim.
+    # Inverse projected edge length weights; interior is still a smooth approximate fit.
+    zfit=design(xy_out,quad)@coeff
+    for i,k in rim_map.items(): residual[remap[k]]=rim3[i,2]-zfit[remap[k]]
+    edge_set={tuple(sorted((x,y))) for f in faces for x,y in zip(f,f[1:]+f[:1])}
+    ee=np.asarray(list(edge_set),dtype=np.int32); a,b=ee[:,0],ee[:,1]
+    ix=np.concatenate((a,b)); jx=np.concatenate((b,a))
+    w=1./np.maximum(np.linalg.norm(xy_out[ix]-xy_out[jx],axis=1),1e-8)
+    total=np.bincount(ix,weights=w,minlength=len(used))
+    free=~fixed
+    for _ in range(350):
+        avg=np.bincount(ix,weights=w*residual[jx],minlength=len(used))/np.maximum(total,1e-12)
+        change=float(np.max(np.abs(avg[free]-residual[free]))) if free.any() else 0.
+        residual[free]=avg[free]
+        if change<1e-7: break
+    local=np.column_stack((xy_out,zfit+residual))
+    world=(local@frame.T)*scale+origin
+    for i,k in rim_map.items(): world[remap[k]]=rim[i]
+    if not np.isfinite(world).all(): raise ValueError('推定曲面が不正です')
+    oriented=[]
+    for f in faces:
+        x,y,z=xy_out[list(f)]; ab=y-x; ac=z-x
+        if ab[0]*ac[1]-ab[1]*ac[0]<0: f=(f[0],f[2],f[1])
+        oriented.append(f)
+    return world.tolist(),oriented,axis.tolist(),quad
+
+class MRS_OT_guide_capture(bpy.types.Operator):
+    bl_idname='mrs.guide_capture'
+    bl_label='Register guide hole / 推定する穴を登録'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        import bmesh
+        s=c.scene.mrs; ob=c.object
+        if not ob or ob.type!='MESH' or ob.mode!='EDIT' or guide_owned(ob):
+            self.report({'ERROR'},'ZEISSを編集モードにして境界辺を選択してください'); return {'CANCELLED'}
+        if s.guide_target==ob:
+            self.report({'ERROR'},'CTではなく基準ZEISSの境界を選んでください'); return {'CANCELLED'}
+        try:
+            bm=bmesh.from_edit_mesh(ob.data)
+            edges=[e for e in bm.edges if e.select and not e.hide]
+            if not edges: raise ValueError('境界辺を選択してください')
+            data=bridge_chain_data(ob,edges)
+            if not data['closed']: raise ValueError('閉じた穴の境界を1つ選択してください')
+            s.guide_source=ob; s.guide_boundary_data=json.dumps(data); s.guide_dirty=True
+            self.report({'INFO'},f'境界登録: {len(data["ids"])} 頂点')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_guide_build(bpy.types.Operator):
+    bl_idname='mrs.guide_build'
+    bl_label='Generate estimated guide / 推定面を生成'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ref=s.guide_source; mesh=None; ob=None
+        if c.mode!='OBJECT':
+            self.report({'ERROR'},'オブジェクトモードに戻ってください'); return {'CANCELLED'}
+        if not ref or guide_owned(ref) or not s.guide_boundary_data:
+            self.report({'ERROR'},'先にZEISSの穴を登録してください'); return {'CANCELLED'}
+        try:
+            coords,faces,axis,quad=guide_fit(ref,s.guide_boundary_data,s.guide_rings,s.guide_resolution)
+            mesh=bpy.data.meshes.new('MRS Surface Guide')
+            mesh.from_pydata(coords,[],faces); mesh.update()
+            if mesh.validate(verbose=False): raise ValueError('不正な推定面を検出しました')
+            ob=bpy.data.objects.new('MRS Surface Guide',mesh)
+            ob['mrs_surface_guide']=1; ob['mrs_guide_axis']=axis
+            c.collection.objects.link(ob); ob.hide_render=True; ob.hide_select=True; ob.hide_set(True)
+            old=s.guide_object; s.guide_object=ob; s.guide_visible=True; s.guide_dirty=False
+            if guide_owned(old):
+                oldmesh=old.data; bpy.data.objects.remove(old,do_unlink=True)
+                if not oldmesh.users: bpy.data.meshes.remove(oldmesh)
+            guide_clear_cache(); guide_redraw(c)
+            self.report({'INFO'},f'推定面: {len(faces)} 三角面 / '+('Quadratic' if quad else 'Plane fallback'))
+            return {'FINISHED'}
+        except Exception as ex:
+            if ob and s.guide_object!=ob: bpy.data.objects.remove(ob,do_unlink=True)
+            if mesh and not mesh.users: bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_guide_delete(bpy.types.Operator):
+    bl_idname='mrs.guide_delete'
+    bl_label='Delete estimated guide / 推定面を削除'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ob=s.guide_object
+        if guide_owned(ob):
+            mesh=ob.data; s.guide_object=None; bpy.data.objects.remove(ob,do_unlink=True)
+            if not mesh.users: bpy.data.meshes.remove(mesh)
+        s.guide_dirty=True; guide_clear_cache(); guide_redraw(c)
+        return {'FINISHED'}
+
+class MRS_OT_guide_activate(bpy.types.Operator):
+    bl_idname='mrs.guide_activate'
+    bl_label='Activate CT / CTをスカルプト対象にする'
+    bl_options={'INTERNAL'}
+    def execute(self,c):
+        s=c.scene.mrs; ob=s.guide_target
+        if not ob or ob.type!='MESH' or ob==s.guide_source or guide_owned(ob) or not c.view_layer.objects.get(ob.name):
+            self.report({'ERROR'},'別のCTメッシュを指定してください'); return {'CANCELLED'}
+        try:
+            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            ob.hide_set(False)
+            if not ob.visible_get(): raise ValueError('CTのコレクションを表示してください')
+            for item in c.selected_objects: item.select_set(False)
+            ob.select_set(True); c.view_layer.objects.active=ob
+            bpy.ops.object.mode_set(mode='SCULPT')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_guide_mask(bpy.types.Operator):
+    bl_idname='mrs.guide_mask'
+    bl_label='Mask using estimated guide / 推定面を基準にマスク'
+    bl_options={'REGISTER','UNDO'}
+    execute=MRS_OT_hole_limit.execute
+    modal=MRS_OT_hole_limit.modal
+    _finish=MRS_OT_hole_limit._finish
+    def _process(self,c):
+        s=c.scene.mrs; ob=s.guide_target; guide=s.guide_object
+        if not guide_owned(guide) or s.guide_dirty:
+            self.report({'ERROR'},'現在の設定で推定面を生成してください'); return {'CANCELLED'}
+        if not ob or ob.type!='MESH' or ob==s.guide_source or guide_owned(ob) or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'別のCTをアクティブにしてDyntopoを解除してください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
+        sculpt=ob.mode=='SCULPT'
+        try:
+            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
+            if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'): raise ValueError('不正なマスク属性')
+            values=np.zeros(len(mesh.vertices),dtype=np.float32)
+            if mask: mask.data.foreach_get('value',values)
+            gm=guide.data; gm.calc_loop_triangles()
+            coords=[guide.matrix_world@v.co for v in gm.vertices]
+            tris=[tuple(t.vertices) for t in gm.loop_triangles]
+            if not tris: raise ValueError('推定面がありません')
+            tree=BVHTree.FromPolygons(coords,tris,all_triangles=True)
+            axis=Vector(guide['mrs_guide_axis']).normalized()
+            if s.guide_flip: axis=-axis
+            reach=float(s.guide_reach); tol=float(s.guide_tolerance); mode=s.guide_mask_mode; add=s.guide_keep_mask
+            if tol>reach: raise ValueError('許容距離を最大探索距離以下にしてください')
+            matched=0; protected=0
+            # A ray through the finite guide footprint avoids extrapolating across other holes.
+            # Signed distance is measured along the local chart axis, not nearest vertex distance.
+            for i,vtx in enumerate(mesh.vertices):
+                if i%3000==0: yield 5+90*i/max(1,len(mesh.vertices)),f'Guide mask {i}/{len(mesh.vertices)}'
+                p=ob.matrix_world@vtx.co
+                q,n,idx,d=tree.ray_cast(p+axis*reach,-axis,2.*reach)
+                if q is None: continue
+                signed=(p-q).dot(axis); matched+=1
+                keep=(abs(signed)<=tol if mode=='NEAR' else signed>tol if mode=='OUTER' else signed<-tol)
+                if keep: values[i]=1.; protected+=1
+                elif not add: values[i]=0.
+            if not matched: raise ValueError('推定面に対応するCT頂点がありません。位置・探索距離を確認してください')
+            yield 98,'Applying guide mask'
+            if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+            mask.data.foreach_set('value',values); mesh.update(); ob.update_tag()
+            self.report({'INFO'},f'保護頂点: {protected} / 対応頂点: {matched}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            guide_redraw(c)
+
+def draw_guide_workflow(box,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    box.label(text=tr('1. Register a ZEISS hole','① ZEISSの穴を指定'))
+    box.prop(s,'guide_source',text=tr('Reference','基準メッシュ'))
+    box.label(text=tr('Edit Mode: select one closed rim','編集モードで閉じた境界辺を1つ選択'))
+    box.operator('mrs.guide_capture',text=tr('Register hole','穴の境界を登録'))
+    if s.guide_boundary_data:
+        try: box.label(text=tr('Registered vertices: ','登録済み頂点: ')+str(len(json.loads(s.guide_boundary_data)['ids'])))
+        except Exception: pass
+    box.separator()
+    box.label(text=tr('2. Estimate surface (Object Mode)','② 推定面を生成（Object Mode）'))
+    box.prop(s,'guide_rings',text=tr('Reference rings','周辺の参照範囲（段数）'))
+    box.prop(s,'guide_resolution',text=tr('Resolution','推定面の細かさ'))
+    box.operator('mrs.guide_build',text=tr('Generate / update guide','推定面を生成・更新'))
+    if guide_owned(s.guide_object):
+        if s.guide_dirty: box.label(text=tr('Settings changed: regenerate','設定変更済み・再生成してください'),icon='ERROR')
+        box.prop(s,'guide_visible',text=tr('Show guide','推定面を表示'))
+        box.prop(s,'guide_color',text=tr('Color','色'))
+        box.prop(s,'guide_alpha',text=tr('Opacity','不透明度'))
+        box.prop(s,'guide_xray',text=tr('Show through CT','CT越しにも表示'))
+        box.prop(s,'guide_wire',text=tr('Wireframe','ワイヤー表示'))
+        box.operator('mrs.guide_delete',text=tr('Delete guide','推定面を削除'))
+    box.separator()
+    box.label(text=tr('3. Mask and edit CT','③ CTをマスクして手動修正'))
+    box.prop(s,'guide_target',text=tr('Working CT','作業CT'))
+    box.operator('mrs.guide_activate',text=tr('Activate CT for sculpt','CTをスカルプト対象にする'))
+    body=box.column()
+    body.enabled=guide_owned(s.guide_object) and not s.guide_dirty
+    body.prop(s,'guide_mask_mode',text=tr('Protect','マスクする範囲'))
+    body.prop(s,'guide_tolerance',text=tr('Tolerance','許容距離'))
+    body.prop(s,'guide_reach',text=tr('Max search distance','最大探索距離（片側）'))
+    body.prop(s,'guide_flip',text=tr('Reverse inside/outside','内外の向きを反転'))
+    body.prop(s,'guide_keep_mask',text=tr('Add to existing mask','既存マスクに追加'))
+    body.label(text=tr('Outside guide footprint is unchanged','推定面の投影範囲外は変更しない'))
+    body.operator('mrs.guide_mask',text=tr('Generate distance mask','推定面基準でマスクを生成'))
+    row=box.row(align=True)
+    row.enabled=bool(s.guide_target and s.guide_target==c.object and c.mode=='SCULPT')
+    for action,en,jp in (('GROW','Grow','拡大'),('SHRINK','Shrink','縮小'),('INVERT','Invert','反転')):
+        op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.guide=True
+    box.prop(s,'base_mask_steps',text=tr('Adjustment steps','拡大・縮小の段数'))
+    row=box.row(); row.enabled=bool(s.guide_target and s.guide_target==c.object and not guide_owned(c.object))
+    row.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=False
+    box.label(text=tr('Use standard Sculpt brushes','標準スカルプトブラシで手動修正'))
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -1834,20 +2196,30 @@ class MRS_PT_panel(bpy.types.Panel):
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
         if s.cleanup_active: draw_cleanup_workflow(l,c)
+        box=section('guide','Estimated surface guide','推定表面ガイド')
+        if box is not None: draw_guide_workflow(box,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_PT_panel)
 def register():
-    global _mask_draw
+    global _mask_draw,_guide_handler
     _mask_draw=None
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
+    _guide_handler=bpy.types.SpaceView3D.draw_handler_add(guide_draw,(),'WINDOW','POST_VIEW')
+    for handlers in (bpy.app.handlers.undo_post,bpy.app.handlers.redo_post):
+        if guide_clear_cache not in handlers: handlers.append(guide_clear_cache)
 def unregister():
-    global _mask_draw
+    global _mask_draw,_guide_handler
+    if _guide_handler is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_guide_handler,'WINDOW'); _guide_handler=None
+    for handlers in (bpy.app.handlers.undo_post,bpy.app.handlers.redo_post):
+        if guide_clear_cache in handlers: handlers.remove(guide_clear_cache)
+    guide_clear_cache()
     if _mask_draw: bpy.types.SpaceView3D.draw_handler_remove(_mask_draw,'WINDOW'); _mask_draw=None
     _mask_sessions.clear()
     clear_projection_preview()
