@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,24,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,25,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -9,76 +9,78 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 
 class MRSSettings(bpy.types.PropertyGroup):
-    show_bridge: BoolProperty(default=False)
-    show_projection: BoolProperty(default=False)
-    workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'})
-    workflow_step: IntProperty(default=0,min=0,max=6,options={'SKIP_SAVE'})
-    show_boundary: BoolProperty(default=False)
-    show_boundary_curve: BoolProperty(default=False)
-    show_guide_mask: BoolProperty(default=False)
-    boundary_curve_object: PointerProperty(type=bpy.types.Object)
-    boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL')
-    cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'})
-    cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'})
-    cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    cleanup_ready: BoolProperty(default=False,options={'SKIP_SAVE'})
-    cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
-    cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
-    show_guide: BoolProperty(default=False)
-    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH' and not obj.get('mrs_surface_guide'),update=lambda self,context:boundary_source_changed(self,context))
-    guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    guide_object: PointerProperty(type=bpy.types.Object)
-    guide_boundary_data: StringProperty(default='')
-    guide_dirty: BoolProperty(default=True)
-    guide_rings: IntProperty(default=5,min=1,max=30,update=lambda self,context:setattr(self,'guide_dirty',True))
-    guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True))
-    guide_visible: BoolProperty(default=True)
-    guide_color: FloatVectorProperty(subtype='COLOR',size=3,min=0,max=1,default=(.12,.85,.65))
-    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR')
-    guide_xray: BoolProperty(default=True)
-    guide_wire: BoolProperty(default=False)
-    guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR')
-    guide_tolerance: FloatProperty(default=.15,min=0,precision=4)
-    guide_reach: FloatProperty(default=2.,min=.000001,precision=4)
-    guide_flip: BoolProperty(default=False)
-    guide_keep_mask: BoolProperty(default=False)
-    show_orientation: BoolProperty(default=False)
-    show_debris: BoolProperty(default=False)
-    projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
-    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description='Symmetric mask outline rings; invariant under inversion')
-    hole_match: FloatProperty(default=.5,min=.000001,precision=4)
-    hole_margin: FloatProperty(default=1,min=0,precision=4)
-    hole_depth: FloatProperty(default=2,min=0,precision=4)
-    purge_boundary: FloatProperty(default=.15,min=0,precision=4)
-    cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description='Disable to ignore CT normal direction when classifying redundant surfaces',default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
-    hole_limit_margin: BoolProperty(default=True)
-    hole_limit_depth: BoolProperty(default=True)
-    limit_depth: BoolProperty(default=True)
-    max_depth: FloatProperty(default=5,min=0,precision=4)
-    limit_lateral: BoolProperty(default=True)
-    max_lateral: FloatProperty(default=5,min=0,precision=4)
-    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description='World-space distance to base surface')
-    base_mask_steps: IntProperty(default=3,min=1,max=100)
-    show_mask_region: BoolProperty(default=True)
-    boundary_width: FloatProperty(default=.05,min=.000001)
-    projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20)
-    projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5)
-    projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5)
-    projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
-    bridge_a_data: StringProperty(default='')
-    bridge_b_data: StringProperty(default='')
-    bridge_smooth: IntProperty(default=0,min=0,max=10)
-    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4)
-    debris_faces: IntProperty(name='Maximum faces',default=100,min=0)
-    debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0)
-    debris_all: BoolProperty(name='Keep largest component only',default=False)
+    show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
+    show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
+    workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
+    workflow_step: IntProperty(default=0,min=0,max=6,options={'SKIP_SAVE'},description="現在の抽出工程")
+    show_boundary: BoolProperty(default=False,description="共通の境界検出・カーブ・推定面を展開します")
+    show_boundary_curve: BoolProperty(default=False,description="境界線を別カーブとして生成する設定を展開します")
+    show_guide_mask: BoolProperty(default=False,description="推定面を基準とした距離マスクの設定を展開します")
+    boundary_curve_object: PointerProperty(type=bpy.types.Object,description="直前に生成した境界カーブ")
+    boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL',description="全ての閉じた穴、または登録した1穴をカーブにします")
+    cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ取りワークフローの表示状態")
+    cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'},description="現在のゴミ取り工程")
+    cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="重複を判定する基準ZEISS。形状は変更しません")
+    cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ゴミ取りを行う抽出済みCT。別オブジェクトを出力します")
+    cleanup_ready: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ判定の完了状態")
+    cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'},description="判定済みの作業対象")
+    cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'},description="判定時の基準")
+    show_guide: BoolProperty(default=False,description="半透明の推定面ガイドと生成設定を展開します")
+    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH' and not obj.get('mrs_surface_guide'),update=lambda self,context:boundary_source_changed(self,context),description="境界を検出する基準ZEISS。変更時は個別穴の登録を解除します")
+    guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="推定面を見ながら修正するCT。距離マスクの対象です")
+    guide_object: PointerProperty(type=bpy.types.Object,description="現在の推定表面ガイド")
+    guide_boundary_data: StringProperty(default='',description="登録した穴の境界情報")
+    guide_dirty: BoolProperty(default=True,description="推定面の再生成が必要かどうか")
+    guide_rings: IntProperty(default=5,min=1,max=30,update=lambda self,context:setattr(self,'guide_dirty',True),description="境界から実測面を何段たどって曲面推定に利用するか。大きいほど広い範囲を参照します")
+    guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True),description="穴の長辺方向の分割数。大きいほど細かい三角面になりますが計算が重くなります")
+    guide_visible: BoolProperty(default=True,description="推定面の半透明オーバーレイを表示・非表示にします")
+    guide_color: FloatVectorProperty(subtype='COLOR',size=3,min=0,max=1,default=(.12,.85,.65),description="推定面ガイドの単色表示。信頼度ではありません")
+    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR',description="推定面の不透明度。小さいほどCTが透けて見えます")
+    guide_xray: BoolProperty(default=True,description="CTの奥にある推定面も透過表示します")
+    guide_wire: BoolProperty(default=False,description="推定面の三角形の辺を追加表示します")
+    guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR',description="近傍・外側・内側のどのCT頂点を保護するか指定します")
+    guide_tolerance: FloatProperty(default=.15,min=0,precision=4,description="推定面から投影軸に沿った許容距離。ワールド座標単位")
+    guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面との対応を探す片側の最大距離。離れた裏面の巻き込みを減らします")
+    guide_flip: BoolProperty(default=False,description="推定面の内側・外側の判定方向を反転します")
+    guide_keep_mask: BoolProperty(default=False,description="ONなら既存マスクに追加。OFFなら対応範囲内を更新。範囲外は維持")
+    orient_method: EnumProperty(items=[('CONNECTED','連続面をそろえる / Connected','隣接する面の辺の向きを整合させ、クリックした側を表にする。曲面や立体向け'),('VIEW','視点方向にそろえる / View','対象の各面を個別にクリック時の視線方向へ向ける。局所的な薄い面向け。折り返しでは辺の向きが不整合になる場合がある')],default='CONNECTED',description='面の表裏をそろえる方法。頂点座標は変えません')
+    orient_scope: EnumProperty(items=[('FULL','マスク内のみ / Full','全頂点がマスクされた面のみ'),('TOUCH','マスクに接する面も / Touch','1頂点でもマスクされた面を含む。マスク端の反転漏れ対策')],default='FULL',description='対象面の選択条件。マスク値0.5以上を保護頂点とする')
+    show_orientation: BoolProperty(default=False,description="面の表裏をそろえる設定を展開します")
+    show_debris: BoolProperty(default=False,description="連結成分のゴミ取り設定を展開します")
+    projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO',description="投影対象の面の側を選択します")
+    extract_overlap_steps: IntProperty(default=3,min=0,max=100,description="マスク境界の両側に追加する輪郭帯の段数。接合用の重なり代")
+    hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの境界点に対応するCT面を探す最大距離。ワールド座標単位")
+    hole_margin: FloatProperty(default=1,min=0,precision=4,description="境界限定時にCT表面に沿って広げる余白。ワールド座標単位")
+    hole_depth: FloatProperty(default=2,min=0,precision=4,description="境界とCTの対応面の距離上限。ワールド座標単位")
+    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="ZEISSの開いた境界からこの距離以内をゴミ除去から保護します。0でも境界自体を保護")
+    cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description="ONは強く逆向きの法線を持つCTを保護。OFFは向きに関係なく判定します。内壁の誤除去に注意",default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
+    hole_limit_margin: BoolProperty(default=True,description="境界に沿う余白を有効にします")
+    hole_limit_depth: BoolProperty(default=True,description="境界対応の奥行き制限を有効にします")
+    limit_depth: BoolProperty(default=True,description="奥行き制限を有効にします")
+    max_depth: FloatProperty(default=5,min=0,precision=4,description="最大奥行き距離")
+    limit_lateral: BoolProperty(default=True,description="横方向の距離制限を有効にします")
+    max_lateral: FloatProperty(default=5,min=0,precision=4,description="最大横方向距離")
+    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの選択面とCTの対応を認める距離。ワールド座標単位")
+    base_mask_steps: IntProperty(default=3,min=1,max=100,description="標準マスク拡大・縮小の繰り返し段数")
+    show_mask_region: BoolProperty(default=True,description="マスク範囲の表示")
+    boundary_width: FloatProperty(default=.05,min=.000001,description="境界線カーブの半径。実際の線幅はその2倍。ワールド座標単位")
+    projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20,description="投影対応を探索する最大距離")
+    projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5,description="投影範囲の余白。正で拡大、負で縮小")
+    projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5,description="投影面の奥行き許容差")
+    projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の基準ZEISS。選択範囲をCTへ投影します")
+    projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の作業CT。アクティブにして使用します")
+    bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ZEISS側の接合境界が登録されたメッシュ")
+    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="CT側の接合境界が登録されたメッシュ")
+    bridge_a_data: StringProperty(default='',description="ZEISS側の登録境界情報")
+    bridge_b_data: StringProperty(default='',description="CT側の登録境界情報")
+    bridge_smooth: IntProperty(default=0,min=0,max=10,description="接合部に追加する頂点だけを平滑化する回数。0は直接接合")
+    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="点打ちパッチの三角形の間隔")
+    debris_faces: IntProperty(name='Maximum faces',default=100,min=0,description="ゴミとみなす連結成分の最大面数")
+    debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0,description="ゴミとみなす連結成分の最大面積。0は無効")
+    debris_all: BoolProperty(name='Keep largest component only',default=False,description="最大の連結成分以外をゴミとする")
 
-    language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA')
-    hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
+    language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA',description="パネルの表示言語")
+    hole_margin: FloatProperty(name='Projection margin (px)', description='画面上の投影輪郭の余白（ピクセル）。正で拡大、負で縮小', default=0, min=-500, max=500)
 
 projection_preview={}
 def boundary_source_changed(s,c):
@@ -94,6 +96,7 @@ def clear_projection_preview():
 
 class MRS_OT_projection_clear(bpy.types.Operator):
     bl_idname='mrs.projection_clear'
+    bl_description="境界線のプレビューを解除します。生成済みカーブ、推定面、マスクは削除しません。"
     bl_label='Clear preview / プレビュー解除'
     def execute(self,c):
         clear_projection_preview(); c.area.tag_redraw(); return {'FINISHED'}
@@ -126,6 +129,7 @@ def boundary_loops(mesh):
 
 class MRS_OT_projection_boundary(bpy.types.Operator):
     bl_idname='mrs.projection_boundary'
+    bl_description="基準メッシュの閉じた開口境界をすべて検出し、オレンジの線で表示します。Object Modeで実行。元の形状は変更しません。"
     bl_label='Detect boundaries / 穴の境界を検出'
     def execute(self,c):
         s=c.scene.mrs; ref=s.guide_source or s.projection_source
@@ -161,6 +165,7 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
 
 class MRS_OT_add_seed(bpy.types.Operator):
     bl_idname='mrs.add_seed'
+    bl_description="内側・外側判定用の参照球を作成します。"
     bl_label='Add movable reference sphere'
     bl_options={'REGISTER','UNDO'}
     side: EnumProperty(items=[('INNER','Inner',''),('OUTER','Outer','')])
@@ -184,6 +189,7 @@ class MRS_OT_add_seed(bpy.types.Operator):
 
 class MRS_OT_rim(bpy.types.Operator):
     bl_idname='mrs.capture_rim'
+    bl_description="選択した境界を参照情報として登録します。"
     bl_label='Draw rim on sculpt mesh'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
@@ -285,6 +291,7 @@ class MRS_OT_rim(bpy.types.Operator):
 
 class MRS_OT_clear_rim(bpy.types.Operator):
     bl_idname='mrs.clear_rim'
+    bl_description="登録した境界情報を解除します。"
     bl_label='Clear registered rims'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -296,6 +303,7 @@ class MRS_OT_clear_rim(bpy.types.Operator):
 
 class MRS_OT_classify(bpy.types.Operator):
     bl_idname='mrs.classify_sides'
+    bl_description="参照情報からメッシュの内側・外側を分類します。"
     bl_label='Classify inner and outer faces'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -409,6 +417,7 @@ def boundary_curve_remove(ob):
 
 class MRS_OT_boundary_curve(bpy.types.Operator):
     bl_idname='mrs.boundary_curve'
+    bl_description="全穴または登録した1穴を実測座標に沿う閉じたPOLYカーブとして生成します。前回の専用カーブを置き換えます。"
     bl_label='Create boundary curve / 境界線カーブを作成'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -445,6 +454,7 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
 
 class MRS_OT_boundary_curve_manage(bpy.types.Operator):
     bl_idname='mrs.boundary_curve_manage'
+    bl_description="境界線カーブだけを表示・非表示・削除します。元メッシュは変更しません。"
     bl_label='Manage boundary curve / 境界線カーブの管理'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[('SHOW','Show',''),('HIDE','Hide',''),('DELETE','Delete','')])
@@ -461,6 +471,7 @@ class MRS_OT_boundary_curve_manage(bpy.types.Operator):
 
 class MRS_OT_base_mask(bpy.types.Operator):
     bl_idname='mrs.base_mask'
+    bl_description="基準メッシュからマスクを作成します。"
     bl_label='Base mesh mask preparation'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[(k,k,'') for k in ('SELECT','MASK','GROW','SHRINK')])
@@ -503,6 +514,7 @@ class MRS_OT_base_mask(bpy.types.Operator):
 
 class MRS_OT_clip(bpy.types.Operator):
     bl_idname='mrs.clip'
+    bl_description="指定した範囲でクリッピングを行います。"
     bl_label='3D clipping region'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[(k,k,'') for k in ('BUILD','ON','OFF','CLEAR','APPLY')])
@@ -612,6 +624,7 @@ class MRS_OT_clip(bpy.types.Operator):
 
 class MRS_OT_clear_mask(bpy.types.Operator):
     bl_idname='mrs.clear_mask'
+    bl_description="対象のスカルプトマスクを全解除します。頂点座標は変更しません。"
     bl_label='Clear all masks / マスク全解除'
     bl_options={'REGISTER','UNDO'}
     use_target: BoolProperty(default=False)
@@ -650,6 +663,7 @@ class MRS_OT_clear_mask(bpy.types.Operator):
 
 class MRS_OT_overlap_mask(bpy.types.Operator):
     bl_idname='mrs.overlap_mask'
+    bl_description="ZEISSで選択した面に近いCT頂点をマスクします。投影許容距離を使います。"
     bl_label='Protect overlapping surface'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -693,6 +707,7 @@ class MRS_OT_overlap_mask(bpy.types.Operator):
 
 class MRS_OT_select_reference(bpy.types.Operator):
     bl_idname='mrs.select_reference'
+    bl_description="基準ZEISSの全頂点・辺・面を選択します。形状は変えません。"
     bl_label='Select entire reference mesh'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -707,6 +722,7 @@ class MRS_OT_select_reference(bpy.types.Operator):
 
 class MRS_OT_hole_limit(bpy.types.Operator):
     bl_idname='mrs.hole_limit'
+    bl_description="ZEISSの全閉境界に対応するCT面を探し、そこにつながるマスクだけを残します。Escで中断できます。"
     bl_label='Limit mask using reference hole boundaries'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -832,6 +848,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
 
 class MRS_OT_purge_overlap(bpy.types.Operator):
     bl_idname='mrs.purge_overlap'
+    bl_description="ZEISSの既存実測面に対応するCT頂点を保護マスクから除外します。距離上限なし。境界保護と法線保護を参照します。再実行はマスクを作り直します。"
     bl_label='Exclude mask over existing surface'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
@@ -921,6 +938,7 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
 
 class MRS_OT_native_mask_adjust(bpy.types.Operator):
     bl_idname='mrs.native_mask_adjust'
+    bl_description="標準スカルプトマスクを拡大・縮小・反転します。拡大と縮小は設定した段数を使用。Sculpt Mode・Dyntopo OFFが必要です。"
     bl_label='Adjust protection mask'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
@@ -953,6 +971,7 @@ def mask_outline_band(mesh,values,steps):
 
 class MRS_OT_outline_mask(bpy.types.Operator):
     bl_idname='mrs.outline_mask'
+    bl_description="マスク境界の両側に指定段数の輪郭帯を計算します。抽出の重なり代に使います。"
     bl_label='Create mask outline band'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -979,6 +998,7 @@ class MRS_OT_outline_mask(bpy.types.Operator):
 
 class MRS_OT_review_mask(bpy.types.Operator):
     bl_idname='mrs.review_mask'
+    bl_description="マスク側・非マスク側・全体の表示を切り替えます。面を削除する操作ではありません。"
     bl_label='Review extraction visibility'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
@@ -1026,6 +1046,7 @@ class MRS_OT_review_mask(bpy.types.Operator):
 
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
+    bl_description="指定したマスク側を別オブジェクトとして出力します。元の形状は保持します。抽出では輪郭帯を追加し、ゴミ取りでは追加しません。"
     bl_label='Extract mesh with outline band'
     bl_options={'REGISTER','UNDO'}
     masked: BoolProperty(default=False)
@@ -1096,6 +1117,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
 
 class MRS_OT_orient_mask(bpy.types.Operator):
     bl_idname='mrs.orient_mask'
+    bl_description="マスク範囲を指定し、ボタンを押した後、表にしたい側から対象面をクリック。連続面または視点方向に面の表裏を揃えます。Escで中止。頂点座標は移動しません。"
     bl_label='Orient masked faces / 面の表裏をそろえる'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
@@ -1107,6 +1129,7 @@ class MRS_OT_orient_mask(bpy.types.Operator):
         if not ob.data.attributes.get('.sculpt_mask'):
             self.report({'ERROR'},'先にマスク範囲を指定してください'); return {'CANCELLED'}
         self.ob=ob; self.area=c.area
+        self.method=c.scene.mrs.orient_method; self.scope=c.scene.mrs.orient_scope
         self.region=next(r for r in c.area.regions if r.type=='WINDOW')
         self.rv=c.space_data.region_3d
         self.area.header_text_set('表にしたい側からマスク内をクリック / Esc: cancel')
@@ -1126,8 +1149,9 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             values=np.empty(len(ob.data.vertices),dtype=np.float32)
             mask.data.foreach_get('value',values)
             bm.from_mesh(ob.data); bm.verts.index_update(); bm.faces.index_update(); bm.faces.ensure_lookup_table()
-            allowed={f for f in bm.faces if all(values[v.index]>=.5 for v in f.verts)}
-            if not allowed: raise ValueError('マスク内に完全に含まれる面がありません')
+            test=all if self.scope=='FULL' else any
+            allowed={f for f in bm.faces if test(values[v.index]>=.5 for v in f.verts)}
+            if not allowed: raise ValueError('対象のマスク面がありません。範囲を確認してください')
             direction=vu.region_2d_to_vector_3d(self.region,self.rv,xy)
             origin=vu.region_2d_to_origin_3d(self.region,self.rv,xy)
             inv=ob.matrix_world.inverted()
@@ -1147,25 +1171,34 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             def flip_for_view(f):
                 return facing(f)<0
             if abs(facing(seed))<1e-5: raise ValueError('面を斜めからではなく、表にしたい側からクリックしてください')
-            remaining=set(allowed); flips=set()
-            while remaining:
-                root=seed if seed in remaining else max(remaining,key=lambda f:abs(facing(f)))
-                state={root:flip_for_view(root)}; remaining.remove(root); stack=[root]
-                while stack:
-                    f=stack.pop()
-                    for edge in f.edges:
-                        if len(edge.link_faces)!=2: continue
-                        g=next(x for x in edge.link_faces if x!=f)
-                        if g not in allowed: continue
-                        lf=next(l for l in f.loops if l.edge==edge)
-                        lg=next(l for l in g.loops if l.edge==edge)
-                        wanted=state[f] != (lf.vert==lg.vert)
-                        if g in state:
-                            if state[g]!=wanted: raise ValueError('面の向きに矛盾があります。範囲を小さくしてください')
-                            continue
-                        if g not in remaining: continue
-                        state[g]=wanted; remaining.remove(g); stack.append(g)
-                flips.update(f for f,v in state.items() if v)
+            grazing=0
+            if self.method=='VIEW':
+                # Per-face winding toward the clicked view direction. Do not move vertices.
+                flips=set()
+                for f in allowed:
+                    score=facing(f)
+                    if score<-1e-5: flips.add(f)
+                    elif abs(score)<=1e-5: grazing+=1
+            else:
+                remaining=set(allowed); flips=set()
+                while remaining:
+                    root=seed if seed in remaining else max(remaining,key=lambda f:abs(facing(f)))
+                    state={root:flip_for_view(root)}; remaining.remove(root); stack=[root]
+                    while stack:
+                        f=stack.pop()
+                        for edge in f.edges:
+                            if len(edge.link_faces)!=2: continue
+                            g=next(x for x in edge.link_faces if x!=f)
+                            if g not in allowed: continue
+                            lf=next(l for l in f.loops if l.edge==edge)
+                            lg=next(l for l in g.loops if l.edge==edge)
+                            wanted=state[f] != (lf.vert==lg.vert)
+                            if g in state:
+                                if state[g]!=wanted: raise ValueError('面の向きに矛盾があります。範囲を小さくしてください')
+                                continue
+                            if g not in remaining: continue
+                            state[g]=wanted; remaining.remove(g); stack.append(g)
+                    flips.update(f for f,v in state.items() if v)
             if flips:
                 bmesh.ops.reverse_faces(bm,faces=list(flips))
                 bm.normal_update()
@@ -1174,7 +1207,8 @@ class MRS_OT_orient_mask(bpy.types.Operator):
                 bm.to_mesh(ob.data); ob.data.update(); ob.update_tag()
             c.space_data.overlay.show_overlays=True
             c.space_data.overlay.show_face_orientation=True
-            self.report({'INFO'},f'反転した面 / Flipped faces: {len(flips)}')
+            if grazing: self.report({'WARNING'},f'視線とほぼ平行な面 {grazing} 枚は向きを維持しました')
+            self.report({'INFO'},f'対象面: {len(allowed)} / 反転: {len(flips)}')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -1185,6 +1219,7 @@ class MRS_OT_orient_mask(bpy.types.Operator):
 
 class MRS_OT_debris(bpy.types.Operator):
     bl_idname='mrs.debris'
+    bl_description="指定条件を満たす連結成分をゴミとして処理します。"
     bl_label='Floating debris'
     bl_options={'REGISTER','UNDO'}
     remove: BoolProperty(default=False)
@@ -1249,6 +1284,7 @@ class MRS_OT_debris(bpy.types.Operator):
 
 class MRS_OT_bridge(bpy.types.Operator):
     bl_idname='mrs.bridge'
+    bl_description="外周順に3点以上を指定して三角形パッチを生成します。Enterで確定。"
     bl_label='Mesh Bridge / メッシュブリッジ'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
@@ -1484,6 +1520,7 @@ def bridge_strip(a,b,closed,offset,smooth_steps):
 
 class MRS_OT_bridge_capture(bpy.types.Operator):
     bl_idname='mrs.bridge_capture'
+    bl_description="編集モードで選択した連続境界辺を接合側として登録します。分岐なしの1本の境界が必要です。"
     bl_label='Register boundary / 境界線登録'
     bl_options={'REGISTER','UNDO'}
     side: EnumProperty(items=[('A','ZEISS',''),('B','CT','')])
@@ -1508,6 +1545,7 @@ class MRS_OT_bridge_capture(bpy.types.Operator):
 
 class MRS_OT_bridge_clear(bpy.types.Operator):
     bl_idname='mrs.bridge_clear'
+    bl_description="ZEISS側とCT側の接合境界登録を解除します。形状は変更しません。"
     bl_label='Clear boundaries / 境界登録解除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -1517,6 +1555,7 @@ class MRS_OT_bridge_clear(bpy.types.Operator):
 _bridge_preview_handlers=set()
 class MRS_OT_bridge_seam(bpy.types.Operator):
     bl_idname='mrs.bridge_seam'
+    bl_description="登録した2つの境界を三角面で接合するプレビュー。Enterで別メッシュを生成、Escで中止。閉ループは左右矢印で対応位置を調整。"
     bl_label='Preview seam / 接合プレビュー'
     bl_options={'REGISTER','UNDO','BLOCKING'}
     def invoke(self,c,e):
@@ -1634,6 +1673,7 @@ WORKFLOW_STEPS=(
 
 class MRS_OT_workflow_open(bpy.types.Operator):
     bl_idname='mrs.workflow_open'
+    bl_description="面抽出のステップ式パネルを開きます。操作結果を確認して次へ進みます。"
     bl_label='Surface extraction workflow / 面を抽出'
     bl_options={'INTERNAL'}
     def execute(self,c):
@@ -1650,6 +1690,7 @@ class MRS_OT_workflow_open(bpy.types.Operator):
 
 class MRS_OT_workflow_nav(bpy.types.Operator):
     bl_idname='mrs.workflow_nav'
+    bl_description="抽出パネルのステップを移動・先頭に戻す・終了します。処理の実行やUndoはしません。"
     bl_label='Extraction workflow navigation'
     bl_options={'INTERNAL'}
     action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
@@ -1761,6 +1802,7 @@ def cleanup_is_ready(s):
 
 class MRS_OT_cleanup_open(bpy.types.Operator):
     bl_idname='mrs.cleanup_open'
+    bl_description="抽出後のゴミ取り専用パネルを開きます。面の抽出とは別に使用できます。"
     bl_label='Surface cleanup workflow / ゴミ取り'
     bl_options={'INTERNAL'}
     def execute(self,c):
@@ -1775,6 +1817,7 @@ class MRS_OT_cleanup_open(bpy.types.Operator):
 
 class MRS_OT_cleanup_nav(bpy.types.Operator):
     bl_idname='mrs.cleanup_nav'
+    bl_description="ゴミ取りパネルのステップを移動・先頭に戻す・終了します。処理の実行やUndoはしません。"
     bl_label='Cleanup workflow navigation'
     bl_options={'INTERNAL'}
     action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
@@ -1789,6 +1832,7 @@ class MRS_OT_cleanup_nav(bpy.types.Operator):
 
 class MRS_OT_cleanup_activate(bpy.types.Operator):
     bl_idname='mrs.cleanup_activate'
+    bl_description="指定した抽出済みCTをアクティブにし、Sculpt Modeに切り替えます。"
     bl_label='Activate extracted mesh / 抽出メッシュを作業対象にする'
     bl_options={'INTERNAL'}
     def execute(self,c):
@@ -2034,6 +2078,7 @@ def guide_fit(ref,raw,rings,resolution):
 
 class MRS_OT_guide_capture(bpy.types.Operator):
     bl_idname='mrs.guide_capture'
+    bl_description="基準ZEISSの編集モードで選択した1つの閉じた境界を推定面用に登録します。"
     bl_label='Register guide hole / 推定する穴を登録'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2057,6 +2102,7 @@ class MRS_OT_guide_capture(bpy.types.Operator):
 
 class MRS_OT_guide_build(bpy.types.Operator):
     bl_idname='mrs.guide_build'
+    bl_description="登録した穴の周囲の実測点から二次曲面を近似し、境界を固定した別ガイドを生成します。実測面は変更しません。大穴では推定誤差に注意。"
     bl_label='Generate estimated guide / 推定面を生成'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2087,6 +2133,7 @@ class MRS_OT_guide_build(bpy.types.Operator):
 
 class MRS_OT_guide_delete(bpy.types.Operator):
     bl_idname='mrs.guide_delete'
+    bl_description="生成した推定面ガイドだけを削除します。CTの形状やマスクは変更しません。"
     bl_label='Delete estimated guide / 推定面を削除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2099,6 +2146,7 @@ class MRS_OT_guide_delete(bpy.types.Operator):
 
 class MRS_OT_guide_activate(bpy.types.Operator):
     bl_idname='mrs.guide_activate'
+    bl_description="指定した作業CTをアクティブにしてSculpt Modeへ移ります。推定面は編集対象になりません。"
     bl_label='Activate CT / CTをスカルプト対象にする'
     bl_options={'INTERNAL'}
     def execute(self,c):
@@ -2118,6 +2166,7 @@ class MRS_OT_guide_activate(bpy.types.Operator):
 
 class MRS_OT_guide_mask(bpy.types.Operator):
     bl_idname='mrs.guide_mask'
+    bl_description="推定面の投影範囲内で距離に応じた保護マスクを生成します。範囲外のマスクは維持。頂点は移動しません。"
     bl_label='Mask using estimated guide / 推定面を基準にマスク'
     bl_options={'REGISTER','UNDO'}
     execute=MRS_OT_hole_limit.execute
@@ -2216,6 +2265,7 @@ def draw_guide_workflow(box,c):
 
 class MRS_OT_boundary_for_extraction(bpy.types.Operator):
     bl_idname='mrs.boundary_for_extraction'
+    bl_description="穴の境界で指定した基準メッシュを面抽出側にも設定します。抽出処理は実行しません。"
     bl_label='Use boundary reference for extraction / 面抽出の基準に使う'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2228,6 +2278,7 @@ class MRS_OT_boundary_for_extraction(bpy.types.Operator):
 
 class MRS_OT_boundary_clear_registration(bpy.types.Operator):
     bl_idname='mrs.boundary_clear_registration'
+    bl_description="推定面・個別カーブ用の1穴登録を解除します。生成済みオブジェクトは削除しません。"
     bl_label='Clear registered hole / 穴の登録を解除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2317,6 +2368,12 @@ class MRS_PT_panel(bpy.types.Panel):
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
+            box.prop(s,'orient_method',text=tr('Method','そろえ方'))
+            box.prop(s,'orient_scope',text=tr('Scope','対象範囲'))
+            if s.orient_method=='VIEW':
+                box.label(text=tr('For local patches; may break edge consistency','局所面向け・隣接面の向きに注意'),icon='ERROR')
+            if c.space_data.type=='VIEW_3D':
+                box.prop(c.space_data.overlay,'show_face_orientation',text=tr('Show face orientation','表裏の色表示'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
