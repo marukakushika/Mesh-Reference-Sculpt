@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,18,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,19,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -8,13 +8,8 @@ from bpy.props import *
 import gpu
 from gpu_extras.batch import batch_for_shader
 
-def enum(items): return [(x,x,'') for x in items]
-def unit(x): return x/max(np.linalg.norm(x),1e-12)
 class MRSSettings(bpy.types.PropertyGroup):
-    show_brush_settings: BoolProperty(default=False)
-    show_brush: BoolProperty(default=True)
     show_bridge: BoolProperty(default=False)
-    show_recon: BoolProperty(default=False)
     show_projection: BoolProperty(default=False)
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
@@ -23,8 +18,6 @@ class MRSSettings(bpy.types.PropertyGroup):
     hole_match: FloatProperty(default=.5,min=.000001,precision=4)
     hole_margin: FloatProperty(default=1,min=0,precision=4)
     hole_depth: FloatProperty(default=2,min=0,precision=4)
-    purge_upper: FloatProperty(default=2.,min=0,precision=4)
-    purge_lower: FloatProperty(default=1.,min=0,precision=4)
     purge_boundary: FloatProperty(default=.15,min=0,precision=4)
     hole_limit_margin: BoolProperty(default=True)
     hole_limit_depth: BoolProperty(default=True)
@@ -35,8 +28,6 @@ class MRSSettings(bpy.types.PropertyGroup):
     overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description='World-space distance to base surface')
     base_mask_steps: IntProperty(default=3,min=1,max=100)
     show_mask_region: BoolProperty(default=True)
-    mask_radius: IntProperty(default=50,min=1,max=500)
-    mask_strength: FloatProperty(default=.8,min=.01,max=1)
     boundary_width: FloatProperty(default=.05,min=.000001)
     projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20)
     projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5)
@@ -50,321 +41,6 @@ class MRSSettings(bpy.types.PropertyGroup):
 
     language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA')
     hole_margin: FloatProperty(name='Projection margin (px)', description='Positive expands, negative shrinks the projected hole outline in viewport pixels', default=0, min=-500, max=500)
-    reference: PointerProperty(type=bpy.types.Object)
-    brush: EnumProperty(items=enum(['Smooth','Push','Extend','Offset']),default='Smooth')
-    surface: EnumProperty(items=enum(['Plane','Quadratic','RBF','Poisson']),default='Quadratic')
-    normal: EnumProperty(items=enum(['Nearest','Weighted','PCA','Surface']),default='Weighted')
-    smooth: EnumProperty(items=enum(['Laplacian','Taubin','Bilateral','Offset-preserving']),default='Offset-preserving')
-    extend: EnumProperty(items=enum(['Distance','Laplacian','ARAP','Edge constraints']),default='Edge constraints')
-    depth: EnumProperty(items=enum(['Per vertex','Local mean','Boundary interpolation','Fixed']),default='Per vertex')
-    radius: FloatProperty(default=50,min=5,max=300)
-    strength: FloatProperty(default=.4,min=.01,max=1)
-    reach: FloatProperty(name='Reference radius (scene units)',default=10,min=.00001)
-    follow: FloatProperty(default=1,min=0,max=1)
-    fixed: FloatProperty(default=0)
-    preview: BoolProperty(default=True)
-    recon_cell: FloatProperty(name='Cell size (scene units)',default=.5,min=.00001)
-    recon_depth: EnumProperty(name='Depth statistic',items=enum(['Median','Mean','Outer','Inner']),default='Outer')
-    recon_flip: BoolProperty(name='Reverse upper direction',default=False)
-    recon_holes: IntProperty(name='Max enclosed hole cells',default=100,min=0,max=100000)
-    recon_smooth: IntProperty(name='Residual smoothing',default=0,min=0,max=20)
-
-class Surface:
-    def __init__(self,points,normals,origin,method):
-        self.o=np.asarray(origin); self.n=unit(normals.mean(0)); self.u=unit(np.cross(self.n,[1,0,0] if abs(self.n[0])<.8 else [0,1,0])); self.v=np.cross(self.n,self.u)
-        self.b=np.array([self.u,self.v,self.n]); q=(points-self.o)@self.b.T; self.scale=max(np.max(np.linalg.norm(q[:,:2],axis=1)),1e-9); q=q/self.scale; self.xy=q[:,:2]; self.method=method
-        if method=='Poisson': raise ValueError('Poisson is documented but not implemented in this build')
-        if method=='RBF':
-            d=np.linalg.norm(self.xy[:,None]-self.xy[None,:],axis=2); K=d*d*np.log(d+1e-12); P=np.c_[np.ones(len(q)),self.xy]; A=np.block([[K+np.eye(len(q))*1e-5,P],[P.T,np.zeros((3,3))]]); self.c=np.linalg.lstsq(A,np.r_[q[:,2],0,0,0],rcond=None)[0]
-        else: self.c=np.linalg.lstsq(self.design(self.xy),q[:,2],rcond=None)[0]
-    def design(self,xy):
-        x,y=xy.T; a=[np.ones(len(x)),x,y]; return np.array(a+([x*x,x*y,y*y] if self.method=='Quadratic' else [])).T
-    def height(self,xy):
-        if self.method=='RBF':
-            d=np.linalg.norm(xy[:,None]-self.xy[None,:],axis=2); return (d*d*np.log(d+1e-12))@self.c[:-3]+np.c_[np.ones(len(xy)),xy]@self.c[-3:]
-        return self.design(xy)@self.c
-    def project(self,p):
-        q=(p-self.o)@self.b.T/self.scale; h=self.height(q[:,:2]); q[:,2]=h; return q@self.b*self.scale+self.o
-    def normals(self,p):
-        q=(p-self.o)@self.b.T/self.scale; xy=q[:,:2]; e=1e-4; dx=(self.height(xy+[e,0])-self.height(xy-[e,0]))/(2*e); dy=(self.height(xy+[0,e])-self.height(xy-[0,e]))/(2*e); n=np.c_[-dx,-dy,np.ones(len(p))]@self.b; return n/np.linalg.norm(n,axis=1)[:,None]
-
-class MRS_OT_brush(bpy.types.Operator):
-    bl_idname='mrs.brush'; bl_label='Reference brush session'; bl_options={'REGISTER','UNDO','BLOCKING'}
-    kind: StringProperty(default='Smooth')
-    def invoke(self,c,e):
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        if not c.object or c.object.mode!='SCULPT':
-            self.report({'ERROR'},'スカルプトモードで使用してください'); return {'CANCELLED'}
-        if c.object.use_dynamic_topology_sculpting or c.object.data.shape_keys or c.object.data.users>1 or any(m.show_viewport for m in c.object.modifiers):
-            self.report({'ERROR'},'Dyntopo・モディファイア・共有メッシュ・シェイプキー非対応'); return {'CANCELLED'}
-        c.scene.mrs.brush=self.kind
-        self.sculpt_object=c.object
-        try:
-            bpy.ops.object.mode_set(mode='OBJECT')
-            result=self.prepare(c,e)
-            if 'RUNNING_MODAL' not in result: self.restore_mode(c)
-            return result
-        except Exception as ex:
-            self.restore_mode(c); self.report({'ERROR'},str(ex)); return {'CANCELLED'}
-    def restore_mode(self,c):
-        if c.object==self.sculpt_object and c.object.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
-    def prepare(self,c,e):
-        s=c.scene.mrs; ob=c.object; ref=s.reference
-        if not ob or ob.type!='MESH' or not ref or ref.type!='MESH' or ref==ob or ob.mode!='OBJECT': self.report({'ERROR'},'Select target mesh in Object Mode and a different reference mesh'); return {'CANCELLED'}
-        if ob.data.users>1 or ob.data.shape_keys: self.report({'ERROR'},'Use single-user mesh without shape keys'); return {'CANCELLED'}
-        if s.surface=='Poisson' and (s.brush!='Offset' or s.normal=='Surface') or s.brush=='Extend' and s.extend=='ARAP': self.report({'ERROR'},'Selected method is reserved, not implemented in v0.1'); return {'CANCELLED'}
-        self.ob=ob; self.s=s; self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW'); self.rv=c.space_data.region_3d; self.mat=ob.matrix_world.copy(); self.inv=self.mat.inverted(); self.orig=np.array([tuple(self.mat@v.co) for v in ob.data.vertices]); self.p=self.orig.copy(); self.adj=[[] for _ in self.p]; counts={}
-        for ed in ob.data.edges:
-            a,b=ed.vertices; self.adj[a].append(b); self.adj[b].append(a)
-        for f in ob.data.polygons:
-            for k in f.edge_keys: counts[k]=counts.get(k,0)+1
-        self.boundary=set(i for k,v in counts.items() if v==1 for i in k)
-        self.mask=np.zeros(len(self.p),dtype=np.float32); attr=ob.data.attributes.get('.sculpt_mask');
-        if attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
-        self.rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices]); nm=ref.matrix_world.to_3x3().inverted().transposed(); self.rn=np.array([tuple((nm@v.normal).normalized()) for v in ref.data.vertices]); self.rtree=KDTree(len(self.rp))
-        for i,p in enumerate(self.rp): self.rtree.insert(p,i)
-        self.rtree.balance(); self.rbvh=BVHTree.FromPolygons(self.rp.tolist(),[list(f.vertices) for f in ref.data.polygons]); self.rebuild(); self.drag=False; self.undo_stack=[]; self.redo_stack=[]; self.changed=False; self.surface=None; self.mouse=None; self.center=None; self.handle=None
-        if not self.begin(e): return {'CANCELLED'}
-        self.drag=True
-        if self.s.preview: self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW')
-        c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
-    def rebuild(self):
-        self.bvh=BVHTree.FromPolygons(self.p.tolist(),[list(f.vertices) for f in self.ob.data.polygons]); self.tree=KDTree(len(self.p))
-        for i,p in enumerate(self.p): self.tree.insert(p,i)
-        self.tree.balance()
-    def write(self):
-        m=np.array(self.inv); local=self.p@m[:3,:3].T+m[:3,3]; self.ob.data.vertices.foreach_set('co',local.astype(np.float32).ravel()); self.ob.data.update(); self.area.tag_redraw()
-    def ray(self,e):
-        xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y); return vu.region_2d_to_origin_3d(self.region,self.rv,xy),vu.region_2d_to_vector_3d(self.region,self.rv,xy)
-    def begin(self,e):
-        o,d=self.ray(e); hit,_,_,_=self.bvh.ray_cast(o,d)
-        if hit is None: self.report({'WARNING'},'対象メッシュにブラシが当たっていません'); return False
-        self.center=hit; self.mouse=(e.mouse_x,e.mouse_y); xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y); r=vu.region_2d_to_location_3d(self.region,self.rv,(xy[0]+self.s.radius,xy[1]),hit); self.radius=max((r-hit).length,1e-9); self.base=self.p.copy(); self.ids=np.array([i for _,i,_ in self.tree.find_range(hit,self.radius)],dtype=int)
-        if not len(self.ids): self.report({'WARNING'},'ブラシ範囲内に頂点がありません'); return False
-        self.w=np.maximum(0,1-np.linalg.norm(self.base[self.ids]-np.array(hit),axis=1)/self.radius)**2*(1-np.clip(self.mask[self.ids],0,1)); near=self.rtree.find_range(hit,self.s.reach); near=sorted(near,key=lambda x:x[2]);
-        if len(near)<6: near=self.rtree.find_n(hit,min(32,len(self.rp)))
-        if len(near)<6: self.report({'WARNING'},'参照メッシュの頂点が不足しています'); return False
-        if not np.any(self.w>0): self.report({'WARNING'},'ブラシ範囲がマスクで保護されています。マスクを解除してください'); return False
-        ix=[i for _,i,_ in near[::max(1,len(near)//160)][:160]]; pts=self.rp[ix]; ns=self.rn[ix]; self.surface=None
-        if self.s.brush!='Offset' or self.s.normal=='Surface': self.surface=Surface(pts,ns,hit,self.s.surface)
-        if self.s.normal=='Nearest': self.n=np.array(self.rbvh.find_nearest(hit)[1])
-        elif self.s.normal=='PCA': self.n=np.linalg.svd(pts-pts.mean(0),full_matrices=False)[2][-1]; self.n*=1 if self.n@ns.mean(0)>=0 else -1
-        else: self.n=unit(np.average(ns,axis=0,weights=1/(np.linalg.norm(pts-np.array(hit),axis=1)+self.s.reach*.05)))
-        if self.s.normal=='Surface': self.n=self.surface.normals(np.array([hit]))[0]
-        if self.s.brush=='Extend' and not any(i in self.boundary for i in self.ids): self.report({'WARNING'},'Start near an open boundary'); return False
-        return True
-    def step(self,e):
-        s=self.s; ids=self.ids; b=self.base[ids]; w=self.w[:,None]; dx=e.mouse_x-self.mouse[0]; dy=e.mouse_y-self.mouse[1]; sign=-1 if e.ctrl else 1; amount=np.clip(dy/s.radius,-2,2)*self.radius*s.strength*sign; surf=self.surface
-        if s.brush=='Offset': out=b+amount*w*self.n
-        else:
-            proj=surf.project(b); n=surf.normals(b); residual=np.sum((b-proj)*n,axis=1); depth=(b-proj)@surf.n
-            if s.brush=='Push': out=b-w*s.strength*min(1,float(np.hypot(dx,dy))/s.radius)*sign*residual[:,None]*n*s.follow
-            elif s.brush=='Smooth':
-                # Smooth residual relative to guide; use full neighborhood including fixed vertices.
-                p=self.p.copy(); a=p[ids]; allids=np.unique(np.concatenate([ids]+[np.array(self.adj[i],dtype=int) for i in ids])); vals=(p[allids]-surf.project(p[allids]))@surf.n; lookup=dict(zip(allids,vals)); old=np.array([lookup[i] for i in ids]); avg=[]
-                for i in ids:
-                    nei=self.adj[i]; vv=np.array([lookup[j] for j in nei]); weights=np.ones(len(vv))
-                    if s.smooth=='Bilateral': weights=np.exp(-((vv-lookup[i])/(self.radius*.15+1e-12))**2)
-                    avg.append(np.average(vv,weights=weights) if len(vv) and weights.sum()>0 else lookup[i])
-                delta=np.array(avg)-old; gain=s.strength*.25
-                if s.smooth=='Offset-preserving': delta-=np.sum(delta*self.w)/max(self.w.sum(),1e-12)
-                if s.smooth=='Taubin':
-                    tmp=dict(lookup); tmp.update(zip(ids,old+gain*self.w*delta)); second=np.array([np.mean([tmp[j] for j in self.adj[i]])-tmp[i] if self.adj[i] else 0 for i in ids]); delta=delta-.53*second
-                out=a+w*gain*delta[:,None]*surf.n*s.follow
-            else:
-                xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y); start=(self.mouse[0]-self.region.x,self.mouse[1]-self.region.y); move=np.array(vu.region_2d_to_location_3d(self.region,self.rv,xy,self.center)-vu.region_2d_to_location_3d(self.region,self.rv,start,self.center)); move-=surf.n*(move@surf.n); disp=w*move*s.strength
-                if s.extend in {'Laplacian','Edge constraints'}:
-                    index={v:k for k,v in enumerate(ids)}; fixed=np.array([i in self.boundary for i in ids]);
-                    for _ in range(4):
-                        new=disp.copy()
-                        for k,i in enumerate(ids):
-                            if not fixed[k] and self.adj[i]: new[k]=.5*disp[k]+.5*np.mean([disp[index[j]] if j in index else np.zeros(3) for j in self.adj[i]],axis=0)*self.w[k]
-                        disp=new
-                raw=b+disp; target=depth.copy()
-                if s.depth=='Fixed': target[:]=s.fixed
-                elif s.depth=='Local mean': target[:]=np.average(depth,weights=np.maximum(self.w,1e-12))
-                elif s.depth=='Boundary interpolation':
-                    bi=np.array([k for k,i in enumerate(ids) if i in self.boundary]);
-                    for k in range(len(ids)):
-                        if k not in bi and len(bi):
-                            ww=1/(np.linalg.norm(b[bi]-b[k],axis=1)+1e-9); target[k]=np.average(depth[bi],weights=ww)
-                desired=surf.project(raw)+target[:,None]*surf.n; out=raw+(desired-raw)*s.follow*np.minimum(1,w*4)
-                if s.extend=='Edge constraints':
-                    # Backtrack to limit edge stretch locally.
-                    index={v:k for k,v in enumerate(ids)}; factor=1.
-                    for _ in range(8):
-                        trial=b+(out-b)*factor; valid=True
-                        for k,i in enumerate(ids):
-                            for j in self.adj[i]:
-                                q=trial[index[j]] if j in index else self.base[j]; length=np.linalg.norm(self.base[i]-self.base[j]); ratio=np.linalg.norm(trial[k]-q)/max(length,1e-12)
-                                if ratio<.5 or ratio>2: valid=False; break
-                            if not valid:break
-                        if valid:break
-                        factor*=.5
-                    out=b+(out-b)*factor if valid else b
-        out[self.w<=0]=b[self.w<=0]; self.p[ids]=out; self.write(); self.changed=True
-    def _draw_preview(self):
-        if not self.s.preview or self.surface is None:return
-        sf=self.surface; t=np.linspace(-self.radius,self.radius,13); lines=[]
-        for x in t:
-            for swap in (False,True):
-                p=np.array([sf.o+sf.u*(y if swap else x)+sf.v*(x if swap else y) for y in t]); p=sf.project(p)
-                for a,b in zip(p[:-1],p[1:]): lines.extend([a,b])
-        shader=gpu.shader.from_builtin('UNIFORM_COLOR'); batch=batch_for_shader(shader,'LINES',{'pos':lines}); gpu.state.blend_set('ALPHA'); shader.bind(); shader.uniform_float('color',(.15,.65,1,.55)); batch.draw(shader); gpu.state.blend_set('NONE')
-    def finish(self,c,cancel=False):
-        cancel=cancel or np.array_equal(self.p,self.orig)
-        if cancel:self.p=self.orig; self.write()
-        if self.handle is not None: bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); self.handle=None
-        self.restore_mode(c); self.area.tag_redraw(); return {'CANCELLED'} if cancel else {'FINISHED'}
-    def record_stroke(self):
-        ids=self.ids.copy()
-        before=self.base[ids].copy(); after=self.p[ids].copy()
-        if np.array_equal(before,after): return
-        self.undo_stack.append((ids,before,after)); self.redo_stack.clear()
-        # Bound history memory, keeping at least the newest stroke.
-        while len(self.undo_stack)>1 and (len(self.undo_stack)>50 or sum(sum(a.nbytes for a in item) for item in self.undo_stack)>128*1024*1024):
-            self.undo_stack.pop(0)
-    def history_step(self,redo=False):
-        if self.drag:
-            self.p[self.ids]=self.base[self.ids]; self.drag=False
-            self.write(); self.rebuild()
-            if not redo: return
-        source=self.redo_stack if redo else self.undo_stack
-        dest=self.undo_stack if redo else self.redo_stack
-        if not source: return
-        item=source.pop(); ids,before,after=item
-        self.p[ids]=after if redo else before
-        dest.append(item); self.surface=None; self.write(); self.rebuild()
-    def modal(self,c,e):
-        try:
-            if e.type in {'ESC','RIGHTMOUSE'} or (e.type=='Z' and e.ctrl and e.value=='PRESS' and not e.shift): return self.finish(c,True)
-            if e.type=='LEFTMOUSE' and e.value=='RELEASE': return self.finish(c)
-            if e.type=='MOUSEMOVE': self.step(e)
-            return {'RUNNING_MODAL'}
-        except Exception as ex:
-            self.report({'ERROR'},str(ex)); return self.finish(c,True)
-
-class MRS_OT_reconstruct(bpy.types.Operator):
-    bl_idname='mrs.reconstruct'
-    bl_label='Build surface preview'
-    bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
-        ob=c.object
-        sculpt=bool(ob and ob.mode=='SCULPT')
-        if sculpt and ob.use_dynamic_topology_sculpting:
-            self.report({'ERROR'},'Dyntopoを解除してください'); return {'CANCELLED'}
-        if not c.preferences.edit.use_global_undo: return {'CANCELLED'}
-        try:
-            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
-            return self.rebuild_mask(c)
-        finally:
-            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
-    def rebuild_mask(self,c):
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        ob=c.object; s=c.scene.mrs; ref=s.reference
-        if not ob or ob.type!='MESH' or ob.mode!='OBJECT' or not ref or ref==ob or ref.type!='MESH':
-            self.report({'ERROR'},'Select target mesh in Object Mode and a separate reference'); return {'CANCELLED'}
-        if ob.data.users>1 or ob.data.shape_keys:
-            self.report({'ERROR'},'共有メッシュ・シェイプキー非対応'); return {'CANCELLED'}
-        mask=ob.data.attributes.get('.sculpt_mask')
-        if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT':
-            self.report({'ERROR'},'先にマスクしてください'); return {'CANCELLED'}
-        values=np.empty(len(ob.data.vertices),dtype=np.float32)
-        mask.data.foreach_get('value',values)
-        ids=np.flatnonzero(values>=.5).tolist()
-        if len(ids)<6:
-            self.report({'ERROR'},'マスク内に6頂点以上必要です'); return {'CANCELLED'}
-        p=np.array([tuple(ob.matrix_world@ob.data.vertices[i].co) for i in ids])
-        origin=p.mean(0); cell=s.recon_cell
-        rp=np.array([tuple(ref.matrix_world@v.co) for v in ref.data.vertices])
-        if len(rp)<6: return {'CANCELLED'}
-        tree=KDTree(len(rp))
-        for i,q in enumerate(rp): tree.insert(q,i)
-        tree.balance()
-        near=tree.find_n(Vector(origin),min(160,len(rp)))
-        ix=[i for _,i,_ in near]
-        nm=ref.matrix_world.to_3x3().inverted().transposed()
-        rn=np.array([tuple((nm@ref.data.vertices[i].normal).normalized()) for i in ix])
-        try:
-            sf=Surface(rp[ix],rn,origin,'Quadratic')
-            if np.linalg.norm(sf.n)<.5: raise ValueError('Inconsistent reference normals')
-            if s.recon_flip:
-                sf=Surface(rp[ix],-rn,origin,'Quadratic')
-            q=(p-origin)@sf.b.T
-            base=sf.height(q[:,:2]/sf.scale)*sf.scale
-            residual=q[:,2]-base
-            buckets={}
-            for xy,z in zip(q[:,:2],residual):
-                k=tuple(np.floor(xy/cell).astype(int)); buckets.setdefault(k,[]).append(float(z))
-            if len(buckets)>200000: raise ValueError('Too many cells; increase cell size')
-            reducer={'Median':np.median,'Mean':np.mean,'Outer':np.max,'Inner':np.min}[s.recon_depth]
-            heights={k:float(reducer(v)) for k,v in buckets.items()}
-            # Find enclosed empty components; never extrapolate outside the occupied footprint.
-            if s.recon_holes and heights:
-                from collections import deque
-                xs,ys=zip(*heights); x0,x1=min(xs)-1,max(xs)+1; y0,y1=min(ys)-1,max(ys)+1
-                if (x1-x0+1)*(y1-y0+1)>1000000: raise ValueError('Grid too large; increase cell size')
-                empty={(x,y) for x in range(x0,x1+1) for y in range(y0,y1+1) if (x,y) not in heights}
-                steps=((1,0),(-1,0),(0,1),(0,-1))
-                while empty:
-                    start=empty.pop(); component=[start]; queue=deque([start]); border=set(); exterior=False
-                    while queue:
-                        x,y=queue.popleft()
-                        if x in (x0,x1) or y in (y0,y1): exterior=True
-                        for dx,dy in steps:
-                            k=(x+dx,y+dy)
-                            if k in empty: empty.remove(k); queue.append(k); component.append(k)
-                            elif k in heights: border.add(k)
-                    if exterior or len(component)>s.recon_holes or not border: continue
-                    known=heights; initial=float(np.mean([heights[k] for k in border]))
-                    values={k:initial for k in component}
-                    for _ in range(200):
-                        new={k:float(np.mean([values.get((k[0]+dx,k[1]+dy),known.get((k[0]+dx,k[1]+dy),values[k])) for dx,dy in steps])) for k in component}
-                        delta=max(abs(new[k]-values[k]) for k in component); values=new
-                        if delta<cell*1e-5: break
-                    heights.update(values)
-            for _ in range(s.recon_smooth):
-                heights={k:.5*z+.5*np.mean([heights.get((k[0]+dx,k[1]+dy),z) for dx,dy in ((1,0),(-1,0),(0,1),(0,-1))]) for k,z in heights.items()}
-            keys=sorted(heights); index={k:i for i,k in enumerate(keys)}
-            xy=(np.array(keys,dtype=float)+.5)*cell
-            z=sf.height(xy/sf.scale)*sf.scale+np.array([heights[k] for k in keys])
-            verts=np.c_[xy,z]@sf.b+origin
-            faces=[]
-            for x,y in keys:
-                a=(x,y); b=(x+1,y); d=(x,y+1); e=(x+1,y+1)
-                for tri in ((a,b,e),(a,e,d)):
-                    if all(k in index for k in tri): faces.append(tuple(index[k] for k in tri))
-            if not faces: raise ValueError('No connected triangles; increase cell size or select a denser patch')
-            used=sorted(set(i for f in faces for i in f)); remap={i:j for j,i in enumerate(used)}
-            import bmesh
-            bm=bmesh.new()
-            try:
-                bm.from_mesh(ob.data); bm.verts.index_update()
-                remove=[f for f in bm.faces if all(values[v.index]>=.5 for v in f.verts)]
-                if not remove: raise ValueError('マスク内に完全に含まれる面がありません')
-                # Preserve the unmasked side of the boundary.
-                oldverts={v for f in remove for v in f.verts}
-                bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
-                loose=[v for v in oldverts if v.is_valid and not v.link_faces]
-                if loose: bmesh.ops.delete(bm,geom=loose,context='VERTS')
-                inv=ob.matrix_world.inverted()
-                nv=[bm.verts.new(inv@Vector(verts[k])) for k in used]
-                layer=bm.verts.layers.float.get('.sculpt_mask')
-                if layer:
-                    for v in nv: v[layer]=1.0
-                for f in faces: bm.faces.new([nv[remap[k]] for k in f])
-                bm.normal_update()
-                bm.to_mesh(ob.data); ob.data.update(); ob.update_tag()
-            finally:
-                bm.free()
-            self.report({'INFO'},f'マスク面を置換 / Replaced with {len(faces)} triangles')
-            return {'FINISHED'}
-        except Exception as ex:
-            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
-
-
 
 projection_preview={}
 def clear_projection_preview():
@@ -670,77 +346,6 @@ def mask_draw():
             sh.uniform_float('color',(.015,.015,.015,.85)); d['mask_batch'].draw(sh)
     finally:
         gpu.matrix.pop(); gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
-
-class MRS_OT_mask_history(bpy.types.Operator):
-    bl_idname='mrs.mask_history'
-    bl_label='Mask undo / redo'
-    redo: BoolProperty(default=False)
-    def execute(self,c):
-        ob=c.scene.mrs.projection_target
-        if not ob: return {'CANCELLED'}
-        d=_mask_sessions.get(ob.as_pointer())
-        if not d: return {'CANCELLED'}
-        src=d['redo' if self.redo else 'history']; dst=d['history' if self.redo else 'redo']
-        if not src: return {'CANCELLED'}
-        ids,before,after=src.pop(); d['values'][ids]=after if self.redo else before; dst.append((ids,before,after)); d['dirty']=True
-        c.area.tag_redraw(); return {'FINISHED'}
-
-class MRS_OT_mask_brush(bpy.types.Operator):
-    bl_idname='mrs.mask_brush'
-    bl_label='Restricted mask brush'
-    def invoke(self,c,e):
-        ob=c.scene.mrs.projection_target
-        if not ob or ob!=c.object or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting or any(m.show_viewport for m in ob.modifiers): return {'CANCELLED'}
-        self.ob=ob; self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW'); self.rv=c.space_data.region_3d
-        self.d=mask_session(ob); self.allowed=self.d['allowed'] if ob.get('mrs_clip_on') and ob.data.attributes.get('mrs_clip_allowed') else np.ones(len(self.d['values']),dtype=bool)
-        self.tree=self.d['tree']; self.values=self.d['values']; self.before={}
-        self.radius=c.scene.mrs.mask_radius; self.strength=c.scene.mrs.mask_strength
-        self.dab(c,e); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
-    def dab(self,c,e):
-        x=e.mouse_x-self.region.x; y=e.mouse_y-self.region.y
-        if not (0<=x<self.region.width and 0<=y<self.region.height): return
-        inv=self.ob.matrix_world.inverted()
-        ro=vu.region_2d_to_origin_3d(self.region,self.rv,(x,y)); rd=vu.region_2d_to_vector_3d(self.region,self.rv,(x,y))
-        hit,loc,_,_=self.ob.ray_cast(inv@ro,(inv.to_3x3()@rd).normalized())
-        if not hit: return
-        world=self.ob.matrix_world@loc
-        edge=vu.region_2d_to_location_3d(self.region,self.rv,(x+self.radius,y),world)
-        radius=max((inv@edge-loc).length,1e-9)
-        for _,i,d in self.tree.find_range(loc,radius):
-            if not self.allowed[i]: continue
-            self.before.setdefault(i,float(self.values[i]))
-            weight=self.strength*max(0,1-d/radius)
-            self.values[i]=np.clip(self.values[i]+(-weight if e.ctrl else weight),0,1)
-        self.d['dirty']=True
-        self.area.tag_redraw()
-
-    def modal(self,c,e):
-        if e.type=='ESC':
-            for i,v in self.before.items(): self.values[i]=v
-            self.d['dirty']=True; self.area.tag_redraw(); return {'CANCELLED'}
-        if e.type=='MOUSEMOVE': self.dab(c,e); return {'RUNNING_MODAL'}
-        if e.type=='LEFTMOUSE' and e.value=='RELEASE':
-            if not self.before: return {'CANCELLED'}
-            ids=np.array(list(self.before),dtype=np.int32); before=np.array(list(self.before.values()),dtype=np.float32)
-            self.d['history'].append((ids,before,self.values[ids].copy())); self.d['history']=self.d['history'][-50:]; self.d['redo'].clear()
-            return {'FINISHED'}
-        return {'RUNNING_MODAL'}
-
-class MRS_OT_mask_tool(bpy.types.Operator):
-    bl_idname='mrs.mask_tool'
-    bl_label='Select restricted mask brush'
-    def execute(self,c):
-        if not c.object or c.object.mode!='SCULPT': return {'CANCELLED'}
-        return bpy.ops.wm.tool_set_by_id(name='mrs.restricted_mask')
-
-class MRS_WST_mask(bpy.types.WorkSpaceTool):
-    bl_space_type='VIEW_3D'
-    bl_context_mode='SCULPT'
-    bl_idname='mrs.restricted_mask'
-    bl_label='Restricted Mask'
-    bl_description='Paint only allowed vertices; Ctrl erases'
-    bl_icon='ops.generic.select_circle'
-    bl_keymap=(('mrs.mask_brush',{'type':'LEFTMOUSE','value':'PRESS'},None),('mrs.mask_brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},None),('mrs.mask_history',{'type':'Z','value':'PRESS','ctrl':True},None),('mrs.mask_history',{'type':'Z','value':'PRESS','ctrl':True,'shift':True},{'properties':[('redo',True)]}))
 
 class MRS_OT_boundary_curve(bpy.types.Operator):
     bl_idname='mrs.boundary_curve'
@@ -1158,45 +763,51 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
             tris=[tuple(t.vertices) for t in rm.loop_triangles]
             if not tris: raise ValueError('Reference has no faces')
             tree=BVHTree.FromPolygons(verts,tris,all_triangles=True)
-            width=s.purge_boundary; upper=s.purge_upper; lower=s.purge_lower
+            width=s.purge_boundary
+            # Even at zero margin, do not treat a closest point on an open rim as coverage.
+            eps=max(1e-7,width*1e-6)
             segments=[]; kd=None; maxhalf=0.
-            if width>0:
-                counts=np.zeros(len(rm.edges),dtype=np.int32)
-                ei=np.empty(len(rm.loops),dtype=np.int32); rm.loops.foreach_get('edge_index',ei)
-                np.add.at(counts,ei,1)
-                for k in np.flatnonzero(counts==1):
-                    a,b=rm.edges[int(k)].vertices
-                    x,y=verts[a],verts[b]
-                    segments.append((x,y))
-                if segments:
-                    kd=KDTree(len(segments))
-                    for i,(x,y) in enumerate(segments):
-                        kd.insert((x+y)*.5,i); maxhalf=max(maxhalf,(y-x).length*.5)
-                    kd.balance()
-            removed=0; reach=max(upper,lower)
-            eps=max(1e-7,reach*1e-6)
+            counts=np.zeros(len(rm.edges),dtype=np.int32)
+            ei=np.empty(len(rm.loops),dtype=np.int32); rm.loops.foreach_get('edge_index',ei)
+            np.add.at(counts,ei,1)
+            for k in np.flatnonzero(counts==1):
+                a,b=rm.edges[int(k)].vertices
+                x,y=verts[a],verts[b]
+                segments.append((x,y))
+            if segments:
+                kd=KDTree(len(segments))
+                for i,(x,y) in enumerate(segments):
+                    kd.insert((x+y)*.5,i); maxhalf=max(maxhalf,(y-x).length*.5)
+                kd.balance()
+            removed=0; opposite=0
+            # World-space normals for rejecting clearly opposite-facing walls.
+            normal_matrix=ob.matrix_world.to_3x3().inverted().transposed()
+            orientation=-1.0 if ob.matrix_world.to_3x3().determinant()<0 else 1.0
             for j,k in enumerate(ids):
                 if j%2000==0: yield 10+85*j/max(1,len(ids)),f'Checking existing surface {j}/{len(ids)}'
-                p=ob.matrix_world@mesh.vertices[int(k)].co
-                q,n,idx,d=tree.find_nearest(p,reach+eps)
-                if q is None or n.length_squared==0: continue
-                # Require a perpendicular projection onto a real triangle, not just proximity to a rim.
-                delta=p-q; signed=delta.dot(n)
-                if (delta-n*signed).length>eps: continue
-                if signed>upper+eps or signed< -lower-eps: continue
+                vtx=mesh.vertices[int(k)]
+                p=ob.matrix_world@vtx.co
+                # Nearest point on actual reference triangles; no upper/lower distance cutoff.
+                q,n,idx,d=tree.find_nearest(p)
+                if q is None or n is None or n.length_squared==0: continue
+                # Reject strongly opposite-facing walls, but allow internal triangle edges
+                # and oblique offsets from rough CT surfaces.
+                vn=normal_matrix@vtx.normal
+                if vn.length_squared>1e-20 and orientation*vn.normalized().dot(n.normalized())<-.5:
+                    opposite+=1; continue
                 protected=False
                 if kd:
-                    for _,i,_ in kd.find_range(q,width+maxhalf):
+                    for _,i,_ in kd.find_range(q,width+maxhalf+eps):
                         x,y=segments[i]; v=y-x
                         t=max(0.,min(1.,(q-x).dot(v)/v.length_squared)) if v.length_squared else 0.
-                        if (q-(x+v*t)).length<=width:
+                        if (q-(x+v*t)).length<=width+eps:
                             protected=True; break
                 if protected: continue
                 values[int(k)]=0.; removed+=1
             yield 98,'Applying mask'
             mask.data.foreach_set('value',values)
             mesh.update(); ob.update_tag()
-            self.report({'INFO'},f'Excluded {removed} masked vertices')
+            self.report({'INFO'},f'Excluded {removed} masked vertices; opposite normals kept: {opposite}')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -1446,7 +1057,7 @@ class MRS_OT_debris(bpy.types.Operator):
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
         ob=c.object; s=c.scene.mrs
-        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob==s.reference or ob.data.users>1 or ob.data.shape_keys:
+        if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or ob==s.projection_source or ob.data.users>1 or ob.data.shape_keys:
             self.report({'ERROR'},'Select a single-user target mesh without shape keys / 対象メッシュを選択してください'); return {'CANCELLED'}
         if ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting:
             self.report({'ERROR'},'Disable Dyntopo first / ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
@@ -1604,67 +1215,24 @@ class MRS_OT_bridge(bpy.types.Operator):
         else: return {'PASS_THROUGH'}
         self.area.tag_redraw(); return {'RUNNING_MODAL'}
 
-class MRS_OT_export(bpy.types.Operator):
-    bl_idname='mrs.export'; bl_label='Export settings JSON'; filepath:StringProperty(subtype='FILE_PATH')
-    def invoke(self,c,e):self.filepath='mesh_reference_settings.json'; c.window_manager.fileselect_add(self); return {'RUNNING_MODAL'}
-    def execute(self,c):
-        s=c.scene.mrs; data={k:getattr(s,k) for k in ['brush','surface','normal','smooth','extend','depth','radius','strength','reach','follow','fixed','preview','recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth','hole_margin']}; data.update(version='0.8.5',reference=s.reference.name if s.reference else None,target=c.object.name if c.object else None)
-        with open(self.filepath,'w',encoding='utf8') as f:json.dump(data,f,indent=2,ensure_ascii=False)
-        return {'FINISHED'}
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
         ja=s.language=='JA'
-        labels={"reference":"参照メッシュ","brush":"ブラシ","radius":"ブラシ半径","strength":"強さ","reach":"参照先を探す半径","follow":"追従の強さ","preview":"曲面プレビュー","surface":"曲面計算","normal":"法線計算","smooth":"滑らかにする方法","extend":"延長方式","depth":"深さを保つ方法","fixed":"固定深さ","recon_cell":"セルサイズ","recon_depth":"深さの計算方法","recon_smooth":"深さのばらつきを滑らかにする","recon_flip":"表裏反転","recon_holes":"穴埋め最大セル数","hole_margin":"投影範囲の拡大・縮小（px）"}
-        choices={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最も近い点","Weighted":"重み付き平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離を保つ","Distance":"距離による重み付け","ARAP":"ARAP（未実装）","Edge constraints":"辺の長さを保つ","Per vertex":"頂点ごと","Local mean":"周辺の平均","Boundary interpolation":"境界から補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
         def tr(en,jp): return jp if ja else en
-        def prop(layout,k):
-            if ja and k in ('brush','surface','normal','smooth','extend','depth','recon_depth'):
-                row=layout.row(); row.label(text=labels[k])
-                row.menu('MRS_MT_'+k,text=choices.get(getattr(s,k),getattr(s,k)))
-            elif ja: layout.prop(s,k,text=labels.get(k,k))
-            else: layout.prop(s,k)
         def section(key,en,jp):
             box=l.box()
             row=box.row()
             opened=getattr(s,'show_'+key)
             row.prop(s,'show_'+key,text=tr(en,jp),icon='TRIA_DOWN' if opened else 'TRIA_RIGHT',emboss=False)
             return box.column() if opened else None
-        box=section('brush','Reference Brush','参照ブラシ')
-        if box is not None:
-            prop(box,'reference')
-            for pair in [('Smooth','Push'),('Extend','Offset')]:
-                row=box.row(align=True)
-                for kind in pair:
-                    op=row.operator('mrs.select_tool',text=choices[kind] if ja else kind,depress=s.brush==kind)
-                    op.kind=kind
-            row=box.row()
-            row.prop(s,'show_brush_settings',text=tr('Brush settings','ブラシの設定'),icon='TRIA_DOWN' if s.show_brush_settings else 'TRIA_RIGHT',emboss=False)
-            if s.show_brush_settings:
-                for k in ['radius','strength','reach','follow','preview']: prop(box,k)
-                if s.brush!='Offset' or s.normal=='Surface': prop(box,'surface')
-                if s.brush=='Offset': prop(box,'normal')
-                if s.brush=='Smooth': prop(box,'smooth')
-                if s.brush=='Extend':
-                    prop(box,'extend'); prop(box,'depth')
-                    if s.depth=='Fixed': prop(box,'fixed')
-                if (s.surface=='Poisson' and (s.brush!='Offset' or s.normal=='Surface')) or (s.brush=='Extend' and s.extend=='ARAP'):
-                    box.label(text=tr('Selected method is not implemented','選択した方法は未実装です'),icon='INFO')
-            box.label(text=tr('Sculpt Mode: drag; release to commit','スカルプトモードでドラッグ・離して確定'))
-            box.operator('mrs.export',text=tr('Export settings JSON','設定をJSON出力'))
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
-        box=section('recon','Surface Reconstruction','表面再構築')
-        if box is not None:
-            prop(box,'reference')
-            for k in ['recon_cell','recon_depth','recon_flip','recon_holes','recon_smooth']: prop(box,k)
-            box.label(text=tr('Replaces masked faces; boundary is not welded','マスク面を置換（境界は未接合）'))
-            box.operator('mrs.reconstruct',text=tr('Replace masked surface','マスク範囲を表面再構築'))
         box=section('projection','Mask painting and extraction','マスク描画範囲・領域抽出')
         if box is not None:
             box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
@@ -1680,10 +1248,9 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
             if s.hole_limit_depth: box.prop(s,'hole_depth',text=tr('Depth','奥行き'))
             box.operator('mrs.hole_limit',text=tr('Limit to holes','⑤ 境界基準でマスクを限定'))
-            box.prop(s,'purge_upper',text=tr('Above surface','表面上方向'))
-            box.prop(s,'purge_lower',text=tr('Below surface','表面下方向'))
             box.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
             box.operator('mrs.purge_overlap',text=tr('Exclude mask over existing surface','既存表面上のマスクを除外'))
+            box.label(text=tr('No distance cutoff; protects open rims','距離上限なし・開いた境界を保護'))
             box.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
             row=box.row(align=True)
             row.operator('mrs.native_mask_adjust',text=tr('Grow mask','② 保護範囲拡大')).action='GROW'
@@ -1705,63 +1272,16 @@ class MRS_PT_panel(bpy.types.Panel):
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-class MRS_OT_enum_choice(bpy.types.Operator):
-    bl_idname='mrs.enum_choice'
-    bl_label='Select option / 選択'
-    bl_options={'REGISTER','UNDO'}
-    key: StringProperty()
-    value: StringProperty()
-    def execute(self,c):
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        if self.key not in ('brush','surface','normal','smooth','extend','depth','recon_depth'): return {'CANCELLED'}
-        setattr(c.scene.mrs,self.key,self.value)
-        return {'FINISHED'}
-
-def make_choice_menu(key):
-    def draw(self,c):
-        labels={"Smooth":"平滑化","Push":"凹凸補正","Extend":"境界延長","Offset":"法線移動","Plane":"平面","Quadratic":"二次曲面","RBF":"RBF曲面","Poisson":"ポアソン（未実装）","Nearest":"最も近い点","Weighted":"重み付き平均","PCA":"主成分分析","Surface":"推定曲面","Laplacian":"ラプラシアン","Taubin":"Taubin","Bilateral":"バイラテラル","Offset-preserving":"距離を保つ","Distance":"距離による重み付け","ARAP":"ARAP（未実装）","Edge constraints":"辺の長さを保つ","Per vertex":"頂点ごと","Local mean":"周辺の平均","Boundary interpolation":"境界から補間","Fixed":"固定","Median":"中央値","Mean":"平均","Outer":"最外面","Inner":"最内面"}
-        for item in c.scene.mrs.bl_rna.properties[key].enum_items:
-            op=self.layout.operator('mrs.enum_choice',text=labels.get(item.identifier,item.name))
-            op.key=key; op.value=item.identifier
-    return type('MRS_MT_'+key,(bpy.types.Menu,),{'__module__':__name__,'bl_idname':'MRS_MT_'+key,'bl_label':'選択','draw':draw})
-choice_menus=tuple(make_choice_menu(k) for k in ('brush','surface','normal','smooth','extend','depth','recon_depth'))
-class MRS_OT_select_tool(bpy.types.Operator):
-    bl_idname='mrs.select_tool'
-    bl_label='Select reference sculpt tool'
-    bl_options={'REGISTER','UNDO'}
-    kind: StringProperty()
-    def execute(self,c):
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
-        if not c.object or c.object.mode!='SCULPT':
-            self.report({'ERROR'},'スカルプトモードに切り替えてください'); return {'CANCELLED'}
-        result=bpy.ops.wm.tool_set_by_id(name='mrs.'+self.kind.lower())
-        if 'FINISHED' in result: c.scene.mrs.brush=self.kind
-        return result
-
-def make_sculpt_tool(kind):
-    return type('MRS_WST_'+kind,(bpy.types.WorkSpaceTool,),{
-        '__module__':__name__, 'bl_space_type':'VIEW_3D','bl_context_mode':'SCULPT',
-        'bl_idname':'mrs.'+kind.lower(),'bl_label':'Reference '+kind,
-        'bl_description':'Reference mesh '+kind+'; drag to deform',
-        'bl_icon':'ops.generic.select_circle',
-        'bl_keymap':(('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS'},{'properties':[('kind',kind)]}),
-                     ('mrs.brush',{'type':'LEFTMOUSE','value':'PRESS','ctrl':True},{'properties':[('kind',kind)]})),
-    })
-sculpt_tools=tuple(make_sculpt_tool(k) for k in ('Smooth','Push','Extend','Offset'))
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_select_tool,MRS_OT_enum_choice,MRS_OT_brush,MRS_OT_reconstruct,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_mask_brush,MRS_OT_mask_history,MRS_OT_mask_tool,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_export,MRS_PT_panel)+choice_menus
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_PT_panel)
 def register():
     global _mask_draw
     _mask_draw=None
     for cls in classes:bpy.utils.register_class(cls)
     bpy.types.Scene.mrs=PointerProperty(type=MRSSettings)
-    for tool in sculpt_tools: bpy.utils.register_tool(tool,separator=True)
 def unregister():
     global _mask_draw
     if _mask_draw: bpy.types.SpaceView3D.draw_handler_remove(_mask_draw,'WINDOW'); _mask_draw=None
     _mask_sessions.clear()
-    for tool in reversed(sculpt_tools): bpy.utils.unregister_tool(tool)
     clear_projection_preview()
     del bpy.types.Scene.mrs
     for cls in reversed(classes):bpy.utils.unregister_class(cls)
