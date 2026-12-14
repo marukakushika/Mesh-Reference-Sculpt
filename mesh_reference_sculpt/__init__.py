@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,20,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,21,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,6 +11,8 @@ from gpu_extras.batch import batch_for_shader
 class MRSSettings(bpy.types.PropertyGroup):
     show_bridge: BoolProperty(default=False)
     show_projection: BoolProperty(default=False)
+    workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'})
+    workflow_step: IntProperty(default=0,min=0,max=8,options={'SKIP_SAVE'})
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
@@ -1488,6 +1490,143 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         return {'PASS_THROUGH'}
 
+
+# The extraction wizard is UI only: the same existing operators do the work.
+# Steps are explicit, so a cancelled long-running operation never advances the UI.
+WORKFLOW_STEPS=(
+    ('Mesh setup','メッシュの指定'),
+    ('Project mask','マスクの投影'),
+    ('Invert mask','マスク反転'),
+    ('Detect boundaries','非多様体境界の取得'),
+    ('Limit to holes','境界基準でマスクを限定'),
+    ('Exclude existing surfaces','既存表面上のマスクを除外'),
+    ('Adjust mask','マスクの微調整'),
+    ('Review surfaces','抽出範囲の確認'),
+    ('Extract surface','面を抽出'),
+)
+
+class MRS_OT_workflow_open(bpy.types.Operator):
+    bl_idname='mrs.workflow_open'
+    bl_label='Surface extraction workflow / 面を抽出'
+    bl_options={'INTERNAL'}
+    def execute(self,c):
+        s=c.scene.mrs
+        if not s.workflow_active: s.workflow_step=0
+        s.workflow_active=True
+        if c.area: c.area.tag_redraw()
+        # Floating popover for quick access; sidebar remains available during viewport editing.
+        try:
+            bpy.ops.wm.call_panel(name='MRS_PT_extraction_popup',keep_open=True)
+        except RuntimeError:
+            self.report({'INFO'},'Use the workflow in the sidebar / サイドバーの作業パネルを使用してください')
+        return {'FINISHED'}
+
+class MRS_OT_workflow_nav(bpy.types.Operator):
+    bl_idname='mrs.workflow_nav'
+    bl_label='Extraction workflow navigation'
+    bl_options={'INTERNAL'}
+    action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
+    def execute(self,c):
+        s=c.scene.mrs
+        if self.action=='PREV': s.workflow_step=max(0,s.workflow_step-1)
+        elif self.action=='NEXT': s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
+        elif self.action=='RESET': s.workflow_step=0
+        else: s.workflow_active=False
+        if c.area: c.area.tag_redraw()
+        return {'FINISHED'}
+
+def draw_extraction_workflow(layout,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    if not s.workflow_active:
+        layout.operator('mrs.workflow_open',text=tr('Surface extraction','面を抽出'))
+        return
+    step=max(0,min(s.workflow_step,len(WORKFLOW_STEPS)-1))
+    box=layout.box()
+    row=box.row(align=True)
+    row.label(text=tr('Surface extraction','面の抽出'),icon='MOD_BOOLEAN')
+    row.operator('mrs.workflow_nav',text='',icon='X').action='CLOSE'
+    row=box.row(align=True)
+    for i in range(len(WORKFLOW_STEPS)):
+        row.label(text=str(i+1) if i==step else '',icon='RADIOBUT_ON' if i==step else 'RADIOBUT_OFF')
+    box.label(text=f'{step+1} / {len(WORKFLOW_STEPS)}  '+WORKFLOW_STEPS[step][int(ja)])
+    box.separator()
+    body=box.column(align=True)
+    if step==0:
+        body.prop(s,'projection_source',text=tr('Base (ZEISS)','ベース（ZEISS）'))
+        body.prop(s,'projection_target',text=tr('Working (CT)','作業メッシュ（CT）'))
+        body.label(text=tr('Make CT active; disable Dyntopo','CTをアクティブ・Dyntopo OFF'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.select_reference',text=tr('Select entire reference','参照メッシュを全選択'))
+    elif step==1:
+        body.prop(s,'overlap_distance',text=tr('Overlap tolerance','投影許容距離'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.overlap_mask',text=tr('Project mask','選択範囲を投影・マスク'))
+    elif step==2:
+        body.label(text=tr('Keep the area not covered by ZEISS','ZEISSがない側をマスク'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
+    elif step==3:
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.projection_boundary',text=tr('Detect boundaries','非多様体境界を取得'))
+        body.operator('mrs.projection_clear',text=tr('Hide boundary preview','境界線プレビュー解除'))
+    elif step==4:
+        body.prop(s,'hole_match',text=tr('Boundary match distance','境界対応距離'))
+        body.prop(s,'hole_limit_margin',text=tr('Limit margin','横幅制限'))
+        if s.hole_limit_margin: body.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
+        body.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
+        if s.hole_limit_depth: body.prop(s,'hole_depth',text=tr('Depth','奥行き'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.hole_limit',text=tr('Limit to holes','境界基準でマスクを限定'))
+        body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
+    elif step==5:
+        body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
+        body.label(text=tr('No distance cutoff','距離上限なし'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.purge_overlap',text=tr('Exclude mask over existing surface','既存表面上のマスクを除外'))
+        body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
+    elif step==6:
+        body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
+        row=body.row(align=True)
+        row.operator('mrs.native_mask_adjust',text=tr('Grow','拡大')).action='GROW'
+        row.operator('mrs.native_mask_adjust',text=tr('Shrink','縮小')).action='SHRINK'
+        body.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
+        body.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
+        body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
+        body.label(text=tr('Standard Sculpt Mask brush works here','標準マスクブラシで手動調整'))
+        body.label(text=tr('Close popup to edit in viewport','小窓を閉じても作業位置は保持'))
+    elif step==7:
+        body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
+        body.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
+        body.operator('mrs.review_mask',text=tr('Review masked','マスク側のみ表示')).action='MASKED'
+        body.operator('mrs.review_mask',text=tr('Review unmasked','非マスク側確認')).action='UNMASKED'
+        body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
+    else:
+        body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
+        row=body.row(); row.scale_y=1.5
+        row.operator('mrs.extract_mask',text=tr('Extract masked surface','マスク部分を抽出')).masked=True
+        body.operator('mrs.extract_mask',text=tr('Extract unmasked surface','非マスク部分を抽出')).masked=False
+        body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
+        body.label(text=tr('Creates a new object; keeps original','新規オブジェクトを生成・元データ保持'))
+    box.separator()
+    row=box.row(align=True)
+    back=row.row(align=True); back.enabled=step>0
+    back.operator('mrs.workflow_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
+    if step<len(WORKFLOW_STEPS)-1:
+        row.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
+    else:
+        row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
+    box.operator('mrs.workflow_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
+
+class MRS_PT_extraction_popup(bpy.types.Panel):
+    bl_label='Surface extraction / 面の抽出'
+    bl_idname='MRS_PT_extraction_popup'
+    bl_space_type='VIEW_3D'
+    bl_region_type='HEADER'
+    bl_ui_units_x=17
+    def draw(self,c):
+        draw_extraction_workflow(self.layout,c)
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -1519,46 +1658,17 @@ class MRS_PT_panel(bpy.types.Panel):
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
-        box=section('projection','Mask painting and extraction','マスク描画範囲・領域抽出')
-        if box is not None:
-            box.prop(s,'projection_source',text=tr('Base mesh','ベースメッシュ'))
-            box.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
-            box.operator('mrs.select_reference',text=tr('Select reference','① 参照メッシュを全選択'))
-            box.prop(s,'overlap_distance',text=tr('Overlap tolerance','投影許容距離'))
-            box.operator('mrs.overlap_mask',text=tr('Project mask','② 選択範囲を投影・マスク'))
-            box.operator('mrs.native_mask_adjust',text=tr('Invert mask','③ マスク反転')).action='INVERT'
-            box.operator('mrs.projection_boundary',text=tr('Detect boundaries','④ 非多様体境界を取得'))
-            box.prop(s,'hole_match',text=tr('Boundary match distance','境界対応距離'))
-            box.prop(s,'hole_limit_margin',text=tr('Limit margin','横幅制限'))
-            if s.hole_limit_margin: box.prop(s,'hole_margin',text=tr('Margin','横幅・輪郭余白'))
-            box.prop(s,'hole_limit_depth',text=tr('Limit depth','奥行き制限'))
-            if s.hole_limit_depth: box.prop(s,'hole_depth',text=tr('Depth','奥行き'))
-            box.operator('mrs.hole_limit',text=tr('Limit to holes','⑤ 境界基準でマスクを限定'))
-            box.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
-            box.operator('mrs.purge_overlap',text=tr('Exclude mask over existing surface','既存表面上のマスクを除外'))
-            box.label(text=tr('No distance cutoff; protects open rims','距離上限なし・開いた境界を保護'))
-            box.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
-            row=box.row(align=True)
-            row.operator('mrs.native_mask_adjust',text=tr('Grow mask','② 保護範囲拡大')).action='GROW'
-            row.operator('mrs.native_mask_adjust',text=tr('Shrink mask','縮小')).action='SHRINK'
-            box.operator('mrs.native_mask_adjust',text=tr('Invert mask','マスク反転')).action='INVERT'
-            box.label(text=tr('Use standard Sculpt Mask brush','標準マスクブラシで手動調整'))
-            box.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
-            box.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
-            box.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
-            row=box.row(align=True)
-            row.operator('mrs.review_mask',text=tr('Review masked','⑥ マスク側のみ表示')).action='MASKED'
-            row.operator('mrs.review_mask',text=tr('Review unmasked','非マスク側確認')).action='UNMASKED'
-            box.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
-            box.operator('mrs.extract_mask',text=tr('Extract masked surface','⑦ マスク部分を抽出')).masked=True
-            box.operator('mrs.extract_mask',text=tr('Extract unmasked surface','非マスク部分を抽出')).masked=False
+        row=l.row(); row.scale_y=1.5
+        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
+        if s.workflow_active:
+            draw_extraction_workflow(l,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_PT_panel)
 def register():
     global _mask_draw
     _mask_draw=None
