@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -28,6 +28,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     hole_margin: FloatProperty(default=1,min=0,precision=4)
     hole_depth: FloatProperty(default=2,min=0,precision=4)
     purge_boundary: FloatProperty(default=.15,min=0,precision=4)
+    cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description='Disable to ignore CT normal direction when classifying redundant surfaces',default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
     hole_limit_margin: BoolProperty(default=True)
     hole_limit_depth: BoolProperty(default=True)
     limit_depth: BoolProperty(default=True)
@@ -799,9 +800,11 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                     kd.insert((x+y)*.5,i); maxhalf=max(maxhalf,(y-x).length*.5)
                 kd.balance()
             removed=0; opposite=0
-            # World-space normals for rejecting clearly opposite-facing walls.
-            normal_matrix=ob.matrix_world.to_3x3().inverted().transposed()
-            orientation=-1.0 if ob.matrix_world.to_3x3().determinant()<0 else 1.0
+            protect_normals=not self.cleanup or s.cleanup_protect_normals
+            # Skip normal calculations completely when normal protection is disabled.
+            if protect_normals:
+                normal_matrix=ob.matrix_world.to_3x3().inverted().transposed()
+                orientation=-1.0 if ob.matrix_world.to_3x3().determinant()<0 else 1.0
             for j,k in enumerate(ids):
                 if j%2000==0: yield 10+85*j/max(1,len(ids)),f'Checking existing surface {j}/{len(ids)}'
                 vtx=mesh.vertices[int(k)]
@@ -811,9 +814,10 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                 if q is None or n is None or n.length_squared==0: continue
                 # Reject strongly opposite-facing walls, but allow internal triangle edges
                 # and oblique offsets from rough CT surfaces.
-                vn=normal_matrix@vtx.normal
-                if vn.length_squared>1e-20 and orientation*vn.normalized().dot(n.normalized())<-.5:
-                    opposite+=1; continue
+                if protect_normals:
+                    vn=normal_matrix@vtx.normal
+                    if vn.length_squared>1e-20 and orientation*vn.normalized().dot(n.normalized())<-.5:
+                        opposite+=1; continue
                 protected=False
                 if kd:
                     for _,i,_ in kd.find_range(q,width+maxhalf+eps):
@@ -1746,6 +1750,9 @@ def draw_cleanup_workflow(layout,c):
         body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','抽出済みの別メッシュを使用・Dyntopo OFF'))
     elif step==1:
         body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
+        body.prop(s,'cleanup_protect_normals',text=tr('Protect opposite-facing walls','反対向きの面を保護（法線）'))
+        if not s.cleanup_protect_normals:
+            body.label(text=tr('Check inner walls before output','内壁の誤除去に注意・出力前に確認'),icon='ERROR')
         body.label(text=tr('No distance cutoff; resets keep mask','距離上限なし・残すマスクを新規生成'))
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.purge_overlap',text=tr('Find redundant surfaces','既存表面上のゴミを判定')).cleanup=True
