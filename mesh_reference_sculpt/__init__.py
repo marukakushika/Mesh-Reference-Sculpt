@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,27,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,28,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -10,6 +10,11 @@ from gpu_extras.batch import batch_for_shader
 
 class MRSSettings(bpy.types.PropertyGroup):
 
+    provenance_step: IntProperty(default=0,min=0,max=3,description='色分けの作業工程。比較と統合出力を切り替える')
+    compare_pair: EnumProperty(items=[('A','ZEISS（A → A修正後）','ZEISS原本と作業中のZEISSを比較'),('B','CT（B → B修正後）','CT原本と作業中のCTを比較')],default='A',description='比較する原本と作業メッシュの組み合わせ')
+    compare_display: PointerProperty(type=bpy.types.Object,description='現在比較色を表示している作業メッシュ')
+    compare_old_color_type: StringProperty(default='MATERIAL',options={'SKIP_SAVE'})
+    compare_old_orientation: BoolProperty(default=False,options={'SKIP_SAVE'})
     show_provenance: BoolProperty(default=False,description='修正前後の4メッシュを比較して由来を色分けする')
     provenance_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='A: ZEISS修正前の原本')
     provenance_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='B: CT修正前の原本')
@@ -1679,11 +1684,8 @@ class MRS_OT_workflow_open(bpy.types.Operator):
         if not s.workflow_active: s.workflow_step=0
         s.workflow_active=True
         if c.area: c.area.tag_redraw()
-        # Floating popover for quick access; sidebar remains available during viewport editing.
-        try:
-            bpy.ops.wm.call_panel(name='MRS_PT_extraction_popup',keep_open=True)
-        except RuntimeError:
-            self.report({'INFO'},'Use the workflow in the sidebar / サイドバーの作業パネルを使用してください')
+        # Keep the workflow in a real sidebar region, not a transient popup.
+        if c.area and c.area.type=='VIEW_3D': c.space_data.show_region_ui=True
         return {'FINISHED'}
 
 class MRS_OT_workflow_nav(bpy.types.Operator):
@@ -1752,7 +1754,7 @@ def draw_extraction_workflow(layout,c):
         body.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=True
         body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
         body.label(text=tr('Standard Sculpt Mask brush works here','標準マスクブラシで手動調整'))
-        body.label(text=tr('Close popup to edit in viewport','小窓を閉じても作業位置は保持'))
+        body.label(text=tr('Keep sidebar open while editing','サイドバーを開いたまま手動修正'))
     elif step==5:
         body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
         body.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
@@ -1809,8 +1811,7 @@ class MRS_OT_cleanup_open(bpy.types.Operator):
         if not s.cleanup_source: s.cleanup_source=s.projection_source
         s.cleanup_active=True
         if c.area: c.area.tag_redraw()
-        try: bpy.ops.wm.call_panel(name='MRS_PT_cleanup_popup',keep_open=True)
-        except RuntimeError: self.report({'INFO'},'サイドバーでゴミ取りを操作してください')
+        if c.area and c.area.type=='VIEW_3D': c.space_data.show_region_ui=True
         return {'FINISHED'}
 
 class MRS_OT_cleanup_nav(bpy.types.Operator):
@@ -2500,34 +2501,264 @@ class MRS_OT_provenance_recolor(bpy.types.Operator):
         mesh.polygons.foreach_set('material_index',labels); mesh.update()
         return {'FINISHED'}
 
+
+# Working-mesh comparison. Keep original materials and existing vertex colors.
+_COMPARE_ATTR='mrs_compare_class'
+_COMPARE_COLOR='MRS_Comparison'
+_COMPARE_OWNER='mrs_comparison_owned'
+_COMPARE_PREV='mrs_comparison_previous_color'
+
+def compare_objects(s):
+    if s.compare_pair=='A': return s.provenance_a,s.provenance_ap,0,2
+    return s.provenance_b,s.provenance_bp,1,3
+
+def compare_attrs(ob):
+    mesh=ob.data
+    a=mesh.attributes.get(_COMPARE_ATTR); col=mesh.color_attributes.get(_COMPARE_COLOR)
+    if not ob.get(_COMPARE_OWNER) or not a or a.domain!='FACE' or a.data_type!='INT' or not col or col.domain!='CORNER' or col.data_type!='FLOAT_COLOR':
+        raise ValueError('比較結果がありません。差分を計算してください')
+    return a,col
+
+def compare_colors(ob,s):
+    mesh=ob.data; attr,col=compare_attrs(ob)
+    labels=np.empty(len(mesh.polygons),dtype=np.int32); attr.data.foreach_get('value',labels)
+    if np.any((labels<0)|(labels>4)): raise ValueError('比較属性が不正です。再計算してください')
+    totals=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_total',totals)
+    palette=np.array([(*getattr(s,k),1.) for k in PROVENANCE_COLORS],dtype=np.float32)
+    col.data.foreach_set('color',palette[np.repeat(labels,totals)].reshape(-1)); mesh.update(); ob.update_tag()
+    return col
+
+def compare_restore_active(ob):
+    if not ob or ob.type!='MESH': return
+    mesh=ob.data
+    active=mesh.color_attributes.active_color
+    if active and active.name==_COMPARE_COLOR:
+        prev=mesh.color_attributes.get(ob.get(_COMPARE_PREV,''))
+        if prev: mesh.color_attributes.active_color=prev
+        else:
+            # No prior color attribute: stop using vertex-color shading on hide.
+            other=next((a for a in mesh.color_attributes if a.name!=_COMPARE_COLOR),None)
+            if other: mesh.color_attributes.active_color=other
+
+def compare_show(c,s,ob):
+    if not c.area or c.area.type!='VIEW_3D': raise ValueError('3Dビューから実行してください')
+    _,col=compare_attrs(ob)
+    previous=s.compare_display
+    if previous and previous!=ob:
+        if previous.mode!='OBJECT': raise ValueError('前の比較対象をObject Modeにしてください')
+        compare_restore_active(previous)
+    if previous!=ob:
+        active=ob.data.color_attributes.active_color
+        if not active or active.name!=_COMPARE_COLOR:
+            ob[_COMPARE_PREV]=active.name if active else ''
+    if not previous:
+        s.compare_old_color_type=c.space_data.shading.color_type
+        s.compare_old_orientation=c.space_data.overlay.show_face_orientation
+    ob.data.color_attributes.active_color=col
+    s.compare_display=ob
+    c.space_data.shading.color_type='VERTEX'
+    c.space_data.overlay.show_face_orientation=False
+    ob.data.update(); ob.update_tag()
+    c.area.tag_redraw()
+
+def compare_hide(c,s):
+    ob=s.compare_display
+    if not ob: return
+    if ob.mode!='OBJECT': raise ValueError('比較対象をObject Modeにしてください')
+    compare_restore_active(ob)
+    s.compare_display=None
+    if c.area and c.area.type=='VIEW_3D':
+        c.space_data.shading.color_type=s.compare_old_color_type or 'MATERIAL'
+        c.space_data.overlay.show_face_orientation=s.compare_old_orientation
+        c.area.tag_redraw()
+
+class MRS_OT_compare_calculate(bpy.types.Operator):
+    bl_idname='mrs.compare_calculate'
+    bl_label='Compare / 差分を計算・更新'
+    bl_description='指定ペアの修正前後を比較し、作業メッシュに専用色属性を追加します。元の形状・材質は変更しません。修正後は再計算してください。Escで中断'
+    bl_options={'REGISTER','UNDO'}
+    execute=MRS_OT_hole_limit.execute
+    modal=MRS_OT_hole_limit.modal
+    _finish=MRS_OT_hole_limit._finish
+    def _process(self,c):
+        import math
+        s=c.scene.mrs; orig,ob,base,changed=compare_objects(s)
+        sculpt=False
+        try:
+            if not orig or not ob or orig==ob or orig.data==ob.data: raise ValueError('比較する原本と別の作業メッシュを指定してください')
+            if not c.preferences.edit.use_global_undo: raise ValueError('Global Undoを有効にしてください')
+            if ob.data.users!=1: raise ValueError('作業メッシュのデータを単独ユーザー化してください')
+            if c.mode=='SCULPT':
+                if c.object!=ob or ob.use_dynamic_topology_sculpting: raise ValueError('作業CT/ZEISSをアクティブにしDyntopoをOFFにしてください')
+                sculpt=True; bpy.ops.object.mode_set(mode='OBJECT')
+            if c.mode!='OBJECT' or orig.mode!='OBJECT' or ob.mode!='OBJECT': raise ValueError('Object Modeまたは作業対象のSculpt Modeで実行してください')
+            if s.compare_display and s.compare_display!=ob and s.compare_display.mode!='OBJECT': raise ValueError('前の比較対象をObject Modeにしてください')
+            mesh=ob.data
+            if mesh.attributes.get(_COMPARE_ATTR) or mesh.attributes.get(_COMPARE_COLOR):
+                compare_attrs(ob)
+            yield 2,'Reading reference'
+            xyz,tris=provenance_read(orig); tree=provenance_tree(xyz,tris); del xyz,tris
+            yield 12,'Reading working mesh'
+            xyz,tris=provenance_read(ob)
+            # Map each tessellated triangle back to its original polygon.
+            parents=np.empty(len(tris),dtype=np.int32); mesh.loop_triangles.foreach_get('polygon_index',parents)
+            labels=np.full(len(mesh.polygons),base,dtype=np.int32)
+            valid=np.zeros(len(mesh.polygons),dtype=bool)
+            tol=float(s.provenance_tolerance); cosine=math.cos(math.radians(s.provenance_normal))
+            for i,t in enumerate(tris):
+                if i%1500==0: yield 15+78*i/max(1,len(tris)),f'Comparing {i}/{len(tris)}'
+                p=xyz[t]; n=np.cross(p[1]-p[0],p[2]-p[0]); norm=float(np.linalg.norm(n))
+                parent=int(parents[i])
+                if norm<=1e-20: continue
+                valid[parent]=True
+                if not math.isfinite(provenance_error(tree,provenance_samples(p),Vector(n/norm),tol,cosine)):
+                    labels[parent]=changed
+            labels[~valid]=4
+            yield 96,'Applying comparison colors'
+            # Only write after all expensive computation has completed.
+            attr=mesh.attributes.get(_COMPARE_ATTR)
+            if not attr: attr=mesh.attributes.new(_COMPARE_ATTR,'INT','FACE')
+            col=mesh.color_attributes.get(_COMPARE_COLOR)
+            if not col: col=mesh.color_attributes.new(name=_COMPARE_COLOR,type='FLOAT_COLOR',domain='CORNER')
+            ob[_COMPARE_OWNER]=1
+            attr.data.foreach_set('value',labels)
+            ob['mrs_comparison_reference']=orig.name
+            ob['mrs_comparison_pair']=s.compare_pair
+            ob['mrs_comparison_tolerance']=tol
+            ob['mrs_comparison_counts']=[int(x) for x in np.bincount(labels,minlength=5)]
+            compare_colors(ob,s); compare_show(c,s,ob)
+            self.report({'INFO'},f'一致: {int(np.sum(labels==base))} / 差分: {int(np.sum(labels==changed))} / 不明: {int(np.sum(labels==4))}')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and c.object==ob and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
+
+class MRS_OT_compare_display(bpy.types.Operator):
+    bl_idname='mrs.compare_display'
+    bl_label='Comparison display / 比較色の表示'
+    bl_description='比較結果の表示・非表示・色のみ更新。形状と材質は変更しません。形状を修正したら差分を再計算してください'
+    bl_options={'REGISTER','UNDO'}
+    action: EnumProperty(items=[('SHOW','Show','計算済み比較色を表示'),('HIDE','Hide','比較色を非表示'),('RECOLOR','Recolor','判定を変えずに色を更新')])
+    def execute(self,c):
+        s=c.scene.mrs; orig,target,_,_=compare_objects(s)
+        ob=s.compare_display if self.action=='HIDE' else target
+        sculpt=False
+        try:
+            if not ob: raise ValueError('比較対象を指定してください')
+            if ob.mode=='SCULPT':
+                if c.object!=ob or ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
+                sculpt=True; bpy.ops.object.mode_set(mode='OBJECT')
+            if ob.mode!='OBJECT': raise ValueError('Object ModeまたはSculpt Modeで実行してください')
+            if self.action=='HIDE': compare_hide(c,s)
+            else:
+                if not orig or ob.get('mrs_comparison_reference')!=orig.name or ob.get('mrs_comparison_pair')!=s.compare_pair: raise ValueError('現在のペアで差分を計算してください')
+                if self.action=='RECOLOR': compare_colors(ob,s)
+                compare_show(c,s,ob)
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if sculpt and c.object==ob and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+
+class MRS_OT_provenance_nav(bpy.types.Operator):
+    bl_idname='mrs.provenance_nav'
+    bl_label='Color workflow navigation / 色分けの工程'
+    bl_description='色分け工程を切り替えます。処理や再計算は自動実行しません'
+    bl_options={'INTERNAL'}
+    step: IntProperty(min=0,max=3)
+    def execute(self,c):
+        c.scene.mrs.provenance_step=self.step
+        if c.area: c.area.tag_redraw()
+        return {'FINISHED'}
+
+class MRS_OT_workflow_popup(bpy.types.Operator):
+    bl_idname='mrs.workflow_popup'
+    bl_label='Open optional popup / 小窓を開く'
+    bl_description='任意の補助小窓を表示します。Blender標準の小窓は操作やモード切替で閉じることがあります。サイドバーの工程は維持されます'
+    bl_options={'INTERNAL'}
+    kind: EnumProperty(items=[('EXTRACT','Extraction',''),('CLEANUP','Cleanup',''),('COLOR','Color','')])
+    def execute(self,c):
+        name={'EXTRACT':'MRS_PT_extraction_popup','CLEANUP':'MRS_PT_cleanup_popup','COLOR':'MRS_PT_provenance_popup'}[self.kind]
+        try: bpy.ops.wm.call_panel(name=name,keep_open=True)
+        except RuntimeError: self.report({'INFO'},'サイドバーで操作してください')
+        return {'FINISHED'}
+
 def draw_provenance(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    for prop,col,en,jp in (
-        ('provenance_a','provenance_color_a','A: ZEISS original','A：ZEISS原本'),
-        ('provenance_b','provenance_color_b','B: CT original','B：CT原本'),
-        ('provenance_ap','provenance_color_ap',"A': ZEISS modified","A'：ZEISS修正後"),
-        ('provenance_bp','provenance_color_bp',"B': CT modified","B'：CT修正後")):
+    steps=[('Register','登録'),('Compare','比較'),('Review','確認・更新'),('Output','統合出力')]
+    step=s.provenance_step
+    row=box.row(align=True)
+    for i,(en,jp) in enumerate(steps):
+        row.operator('mrs.provenance_nav',text=str(i+1),depress=step==i).step=i
+    box.label(text=f'{step+1} / 4  '+steps[step][int(ja)])
+    def entry(prop,col,en,jp):
         box.label(text=tr(en,jp))
         row=box.row(align=True); split=row.split(factor=.78,align=True)
         split.prop(s,prop,text=''); split.prop(s,col,text='')
-    box.separator()
-    box.prop(s,'provenance_final',text=tr('Final (optional)','最終統合メッシュ（任意）'))
-    box.prop(s,'provenance_color_unknown',text=tr('Unknown / seam','不明・接合部の色'))
-    box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
-    box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線の角度許容差（度）'))
-    if s.provenance_final:
-        box.prop(s,'provenance_match',text=tr('Final match distance','最終面の対応距離'))
-        box.prop(s,'provenance_tie',text=tr('Ambiguity distance','由来の曖昧判定距離'))
+    if step==0:
+        entry('provenance_a','provenance_color_a','A: ZEISS original','A：ZEISS原本')
+        entry('provenance_b','provenance_color_b','B: CT original','B：CT原本')
+        entry('provenance_ap','provenance_color_ap',"A': ZEISS working","A'：ZEISS作業中・修正後")
+        entry('provenance_bp','provenance_color_bp',"B': CT working","B'：CT作業中・修正後")
+        box.label(text=tr('Only one pair is needed to compare','比較だけなら1ペアでOK'))
+    elif step==1 or step==2:
+        box.prop(s,'compare_pair',text=tr('Pair','比較対象'))
+        if s.compare_pair=='A':
+            entry('provenance_a','provenance_color_a','Original','ZEISS原本')
+            entry('provenance_ap','provenance_color_ap','Working','ZEISS作業中')
+        else:
+            entry('provenance_b','provenance_color_b','Original','CT原本')
+            entry('provenance_bp','provenance_color_bp','Working','CT作業中')
+        box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
+        box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線角度許容差（度）'))
+        box.prop(s,'provenance_color_unknown',text=tr('Unknown','不明の色'))
+        row=box.row(); row.scale_y=1.4
+        row.operator('mrs.compare_calculate',text=tr('Calculate / update difference','差分を計算・更新'))
+        orig,ob,_,_=compare_objects(s)
+        if ob and orig and ob.get(_COMPARE_OWNER) and ob.get('mrs_comparison_reference')==orig.name and ob.get('mrs_comparison_pair')==s.compare_pair:
+            counts=ob.get('mrs_comparison_counts')
+            if counts:
+                base,changed=(0,2) if s.compare_pair=='A' else (1,3)
+                box.label(text=tr('Last result: ','前回の結果：')+f'{counts[base]} / {counts[changed]}')
+                box.label(text=tr('Original / changed faces','一致面数 / 差分面数'))
+            row=box.row(align=True)
+            row.operator('mrs.compare_display',text=tr('Show','表示')).action='SHOW'
+            row.operator('mrs.compare_display',text=tr('Recolor','色だけ更新')).action='RECOLOR'
+        if s.compare_display:
+            box.label(text=tr('Displaying: ','表示中：')+s.compare_display.name)
+            box.operator('mrs.compare_display',text=tr('Hide comparison colors','比較色を非表示')).action='HIDE'
+        box.label(text=tr('Edit working mesh; recalculate after edits','作業メッシュを修正後、差分を再計算'))
+        box.label(text=tr('Solid vertex colors; original material unchanged','Solid頂点色表示・材質は変更なし'))
     else:
-        box.label(text=tr('Combines objects without welding','修正後2メッシュを結合（溶接なし）'),icon='INFO')
-    row=box.row(); row.scale_y=1.4
-    row.operator('mrs.provenance_generate',text=tr('Generate colored mesh','色分け済み統合メッシュを生成'))
-    if s.provenance_output and s.provenance_output.get('mrs_provenance_output'):
-        box.label(text=s.provenance_output.name,icon='CHECKMARK')
-        box.operator('mrs.provenance_recolor',text=tr('Update colors only','色だけ更新'))
+        box.prop(s,'provenance_final',text=tr('Final (optional)','最終統合メッシュ（任意）'))
+        box.prop(s,'provenance_color_unknown',text=tr('Unknown / seam','不明・接合部の色'))
+        box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
+        box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線の角度許容差（度）'))
+        if s.provenance_final:
+            box.prop(s,'provenance_match',text=tr('Final match distance','最終面の対応距離'))
+            box.prop(s,'provenance_tie',text=tr('Ambiguity distance','由来の曖昧判定距離'))
+        else: box.label(text=tr('Combines objects without welding','修正後2メッシュを結合（溶接なし）'),icon='INFO')
+        box.label(text=tr('Output requires all four meshes','統合出力には4メッシュが必要'))
+        row=box.row(); row.scale_y=1.4
+        row.operator('mrs.provenance_generate',text=tr('Generate colored mesh','色分け済み統合メッシュを生成'))
+        if s.provenance_output and s.provenance_output.get('mrs_provenance_output'):
+            box.label(text=s.provenance_output.name,icon='CHECKMARK')
+            box.operator('mrs.provenance_recolor',text=tr('Update colors only','色だけ更新'))
+        box.label(text=tr('Save BLEND or export OBJ+MTL / PLY','BLEND保存・OBJ+MTL / PLY出力対応'))
+    box.separator()
+    row=box.row(align=True)
+    if step>0: row.operator('mrs.provenance_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').step=step-1
+    if step<3: row.operator('mrs.provenance_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').step=step+1
     box.label(text=tr('Geometric estimate, not edit history','幾何差分による推定・編集履歴ではない'))
-    box.label(text=tr('Save BLEND or export OBJ+MTL / PLY','BLEND保存・OBJ+MTL / PLY出力対応'))
+
+class MRS_PT_provenance_popup(bpy.types.Panel):
+    bl_label='Color classification / 色分け'
+    bl_idname='MRS_PT_provenance_popup'
+    bl_space_type='VIEW_3D'; bl_region_type='WINDOW'
+    def draw(self,c): draw_provenance(self.layout,c)
 
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
@@ -2565,12 +2796,17 @@ class MRS_PT_panel(bpy.types.Panel):
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
         if s.workflow_active:
+            l.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='EXTRACT'
             draw_extraction_workflow(l,c)
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
-        if s.cleanup_active: draw_cleanup_workflow(l,c)
+        if s.cleanup_active:
+            l.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='CLEANUP'
+            draw_cleanup_workflow(l,c)
         box=section('provenance','Color classification','色分け')
-        if box is not None: draw_provenance(box,c)
+        if box is not None:
+            box.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='COLOR'
+            draw_provenance(box,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area to change','変更したい範囲をマスク'))
@@ -2582,7 +2818,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
