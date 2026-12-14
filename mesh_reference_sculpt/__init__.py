@@ -2937,7 +2937,7 @@ class MRS_OT_clone_surface(bpy.types.Operator):
         if self.protect and attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
         hidden=np.empty(n,dtype=bool); mesh.vertices.foreach_get('hide',hidden)
         self.kd=KDTree(n)
-        for i,p in enumerate(self.xyz): self.kd.insert(p,i)
+        for i,p in enumerate(self.xyz): self.kd.insert(Vector(p),i)
         self.kd.balance(); self.hidden=hidden
         self.stroke_old={}; self.stroke_weights={}
         self.dragging=True; self.last_xy=xy; self.last_hit=hit[0]
@@ -2974,6 +2974,7 @@ class MRS_OT_clone_surface(bpy.types.Operator):
             self.stroke_weights[i]=w
             if abs(displacement)<1e-10 and i not in self.stroke_old: continue
             if i not in self.stroke_old: self.stroke_old[i]=self.stroke_local[i].copy()
+            self.changed=True
             self.mesh.vertices[i].co=self.inv@(q+axis*displacement)
             touched=True
         if touched:
@@ -3071,7 +3072,7 @@ class MRS_OT_clone_surface(bpy.types.Operator):
                 if self.inside(xy): self.move_stroke(xy)
                 self.end_stroke(); self.area.tag_redraw(); return {'RUNNING_MODAL'}
             if not self.inside(xy): return {'RUNNING_MODAL'}
-            if e.type=='LEFTMOUSE' and e.value=='PRESS':
+            if e.type=='LEFTMOUSE' and e.value=='PRESS' and not self.dragging:
                 if e.ctrl: self.capture(xy)
                 else: self.begin_stroke(xy)
             elif e.type=='MOUSEMOVE':
