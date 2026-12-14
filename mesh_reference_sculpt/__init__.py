@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,25,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,26,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -43,8 +43,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面との対応を探す片側の最大距離。離れた裏面の巻き込みを減らします")
     guide_flip: BoolProperty(default=False,description="推定面の内側・外側の判定方向を反転します")
     guide_keep_mask: BoolProperty(default=False,description="ONなら既存マスクに追加。OFFなら対応範囲内を更新。範囲外は維持")
-    orient_method: EnumProperty(items=[('CONNECTED','連続面をそろえる / Connected','隣接する面の辺の向きを整合させ、クリックした側を表にする。曲面や立体向け'),('VIEW','視点方向にそろえる / View','対象の各面を個別にクリック時の視線方向へ向ける。局所的な薄い面向け。折り返しでは辺の向きが不整合になる場合がある')],default='CONNECTED',description='面の表裏をそろえる方法。頂点座標は変えません')
-    orient_scope: EnumProperty(items=[('FULL','マスク内のみ / Full','全頂点がマスクされた面のみ'),('TOUCH','マスクに接する面も / Touch','1頂点でもマスクされた面を含む。マスク端の反転漏れ対策')],default='FULL',description='対象面の選択条件。マスク値0.5以上を保護頂点とする')
+    orient_scope: EnumProperty(items=[('FULL','マスク内のみ / Full','全頂点がマスクされた面のみ'),('TOUCH','マスクに接する面も / Touch','1頂点でもマスクされた面を含む。マスク端の反転漏れ対策')],default='TOUCH',description='対象面の選択条件。マスク値0.5以上の頂点を含む面、または全頂点がマスクされた面を対象にします')
     show_orientation: BoolProperty(default=False,description="面の表裏をそろえる設定を展開します")
     show_debris: BoolProperty(default=False,description="連結成分のゴミ取り設定を展開します")
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO',description="投影対象の面の側を選択します")
@@ -1117,7 +1116,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
 
 class MRS_OT_orient_mask(bpy.types.Operator):
     bl_idname='mrs.orient_mask'
-    bl_description="マスク範囲を指定し、ボタンを押した後、表にしたい側から対象面をクリック。連続面または視点方向に面の表裏を揃えます。Escで中止。頂点座標は移動しません。"
+    bl_description='マスク範囲を指定し、正しい向きの基準面をクリックします。その面の実際の法線と逆向きの対象面だけを反転します。基準面はマスク外でも可。視点方向は使いません。Escで中止。頂点座標は移動しません。'
     bl_label='Orient masked faces / 面の表裏をそろえる'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
@@ -1129,10 +1128,10 @@ class MRS_OT_orient_mask(bpy.types.Operator):
         if not ob.data.attributes.get('.sculpt_mask'):
             self.report({'ERROR'},'先にマスク範囲を指定してください'); return {'CANCELLED'}
         self.ob=ob; self.area=c.area
-        self.method=c.scene.mrs.orient_method; self.scope=c.scene.mrs.orient_scope
+        self.scope=c.scene.mrs.orient_scope
         self.region=next(r for r in c.area.regions if r.type=='WINDOW')
         self.rv=c.space_data.region_3d
-        self.area.header_text_set('表にしたい側からマスク内をクリック / Esc: cancel')
+        self.area.header_text_set('正しい向きの基準面をクリック（マスク外も可） / Esc: cancel')
         c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
     def modal(self,c,e):
         if e.type=='ESC':
@@ -1155,60 +1154,42 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             direction=vu.region_2d_to_vector_3d(self.region,self.rv,xy)
             origin=vu.region_2d_to_origin_3d(self.region,self.rv,xy)
             inv=ob.matrix_world.inverted()
-            tree=BVHTree.FromBMesh(bm)
+            # Pick the actual visible face of this object, even outside the mask.
+            visible=[f for f in bm.faces if not f.hide]
+            if not visible: raise ValueError('表示されている面がありません')
+            bm.verts.ensure_lookup_table()
+            tree=BVHTree.FromPolygons([v.co.copy() for v in bm.verts],[tuple(v.index for v in f.verts) for f in visible])
             hit,_,idx,_=tree.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
-            if idx is None or bm.faces[idx] not in allowed: raise ValueError('マスク内の面をクリックしてください')
-            seed=bm.faces[idx]
+            if idx is None: raise ValueError('基準にする面をクリックしてください')
+            seed=visible[idx]
             bm.normal_update()
-            # Compare actual world-space polygon winding with the direction
-            # toward the viewer, not the incoming ray or a stale normal.
-            toward=-direction.normalized()
-            def facing(f):
-                p=[ob.matrix_world@v.co for v in f.verts]
-                n=Vector((0,0,0))
-                for i in range(1,len(p)-1): n+=(p[i]-p[0]).cross(p[i+1]-p[0])
-                return n.normalized().dot(toward) if n.length>1e-15 else 0.0
-            def flip_for_view(f):
-                return facing(f)<0
-            if abs(facing(seed))<1e-5: raise ValueError('面を斜めからではなく、表にしたい側からクリックしてください')
-            grazing=0
-            if self.method=='VIEW':
-                # Per-face winding toward the clicked view direction. Do not move vertices.
-                flips=set()
-                for f in allowed:
-                    score=facing(f)
-                    if score<-1e-5: flips.add(f)
-                    elif abs(score)<=1e-5: grazing+=1
-            else:
-                remaining=set(allowed); flips=set()
-                while remaining:
-                    root=seed if seed in remaining else max(remaining,key=lambda f:abs(facing(f)))
-                    state={root:flip_for_view(root)}; remaining.remove(root); stack=[root]
-                    while stack:
-                        f=stack.pop()
-                        for edge in f.edges:
-                            if len(edge.link_faces)!=2: continue
-                            g=next(x for x in edge.link_faces if x!=f)
-                            if g not in allowed: continue
-                            lf=next(l for l in f.loops if l.edge==edge)
-                            lg=next(l for l in g.loops if l.edge==edge)
-                            wanted=state[f] != (lf.vert==lg.vert)
-                            if g in state:
-                                if state[g]!=wanted: raise ValueError('面の向きに矛盾があります。範囲を小さくしてください')
-                                continue
-                            if g not in remaining: continue
-                            state[g]=wanted; remaining.remove(g); stack.append(g)
-                    flips.update(f for f,v in state.items() if v)
+            # World-space geometric normals, including mirrored object transforms.
+            # The clicked polygon's existing winding is authoritative, never the view.
+            normal_matrix=inv.to_3x3().transposed()
+            sign=-1.0 if ob.matrix_world.to_3x3().determinant()<0 else 1.0
+            def world_normal(f):
+                n=normal_matrix@f.normal
+                return sign*n.normalized() if n.length_squared>1e-20 else None
+            reference=world_normal(seed)
+            if reference is None: raise ValueError('基準面の法線が計算できません。別の面をクリックしてください')
+            flips=set(); grazing=0; degenerate=0
+            for f in allowed:
+                if f==seed: continue
+                n=world_normal(f)
+                if n is None: degenerate+=1; continue
+                score=n.dot(reference)
+                if score<-1e-6: flips.add(f)
+                elif abs(score)<=1e-6: grazing+=1
             if flips:
                 bmesh.ops.reverse_faces(bm,faces=list(flips))
                 bm.normal_update()
-            if facing(seed)<=0: raise ValueError('表面方向の検証に失敗しました。変更は保存していません')
+            check=world_normal(seed)
+            if check is None or check.dot(reference)<.99999: raise ValueError('基準面の向きが変化しました。変更は保存していません')
             if flips:
                 bm.to_mesh(ob.data); ob.data.update(); ob.update_tag()
             c.space_data.overlay.show_overlays=True
             c.space_data.overlay.show_face_orientation=True
-            if grazing: self.report({'WARNING'},f'視線とほぼ平行な面 {grazing} 枚は向きを維持しました')
-            self.report({'INFO'},f'対象面: {len(allowed)} / 反転: {len(flips)}')
+            self.report({'INFO'},f'対象面: {len(allowed)} / 反転: {len(flips)} / 直交・退化で維持: {grazing+degenerate}')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -2367,14 +2348,13 @@ class MRS_PT_panel(bpy.types.Panel):
         if s.cleanup_active: draw_cleanup_workflow(l,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
-            box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
-            box.prop(s,'orient_method',text=tr('Method','そろえ方'))
+            box.label(text=tr('Mask the area to change','変更したい範囲をマスク'))
+            box.label(text=tr('Click a correctly oriented reference face','正しい向きの面をクリック（マスク外も可）'))
             box.prop(s,'orient_scope',text=tr('Scope','対象範囲'))
-            if s.orient_method=='VIEW':
-                box.label(text=tr('For local patches; may break edge consistency','局所面向け・隣接面の向きに注意'),icon='ERROR')
             if c.space_data.type=='VIEW_3D':
                 box.prop(c.space_data.overlay,'show_face_orientation',text=tr('Show face orientation','表裏の色表示'))
-            box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
+            box.operator('mrs.orient_mask',text=tr('Match clicked face','クリックした面の向きにそろえる'))
+            box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
 classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_PT_panel)
