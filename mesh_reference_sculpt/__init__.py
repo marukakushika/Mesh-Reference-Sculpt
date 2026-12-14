@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,21,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,22,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -12,7 +12,14 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_bridge: BoolProperty(default=False)
     show_projection: BoolProperty(default=False)
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'})
-    workflow_step: IntProperty(default=0,min=0,max=8,options={'SKIP_SAVE'})
+    workflow_step: IntProperty(default=0,min=0,max=7,options={'SKIP_SAVE'})
+    cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'})
+    cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'})
+    cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH')
+    cleanup_ready: BoolProperty(default=False,options={'SKIP_SAVE'})
+    cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
+    cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'})
     show_orientation: BoolProperty(default=False)
     show_debris: BoolProperty(default=False)
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO')
@@ -747,11 +754,12 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
     bl_idname='mrs.purge_overlap'
     bl_label='Exclude mask over existing surface'
     bl_options={'REGISTER','UNDO'}
+    cleanup: BoolProperty(default=False)
     execute=MRS_OT_hole_limit.execute
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
     def _process(self,c):
-        s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
+        s=c.scene.mrs; ref=s.cleanup_source if self.cleanup else s.projection_source; ob=s.cleanup_target if self.cleanup else s.projection_target
         if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'Select separate reference and target meshes; disable Dyntopo'); return {'CANCELLED'}
         if not c.preferences.edit.use_global_undo:
@@ -760,9 +768,13 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
         try:
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
-            if not mask: raise ValueError('Create a mask first')
-            values=np.empty(len(mesh.vertices),dtype=np.float32)
-            mask.data.foreach_get('value',values)
+            if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'): raise ValueError('Invalid mask attribute')
+            if self.cleanup:
+                values=np.ones(len(mesh.vertices),dtype=np.float32)
+            else:
+                if not mask: raise ValueError('Create a mask first')
+                values=np.empty(len(mesh.vertices),dtype=np.float32)
+                mask.data.foreach_get('value',values)
             ids=np.flatnonzero(values>=.5)
             yield 5,'Building reference BVH'
             rm=ref.data; rm.calc_loop_triangles()
@@ -812,8 +824,11 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                 if protected: continue
                 values[int(k)]=0.; removed+=1
             yield 98,'Applying mask'
+            if mask is None: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
             mask.data.foreach_set('value',values)
             mesh.update(); ob.update_tag()
+            if self.cleanup:
+                s.cleanup_ready=True; s.cleanup_ready_target=ob; s.cleanup_ready_source=ref
             self.report({'INFO'},f'Excluded {removed} masked vertices; opposite normals kept: {opposite}')
             return {'FINISHED'}
         except Exception as ex:
@@ -825,9 +840,12 @@ class MRS_OT_native_mask_adjust(bpy.types.Operator):
     bl_idname='mrs.native_mask_adjust'
     bl_label='Adjust protection mask'
     bl_options={'REGISTER','UNDO'}
+    cleanup: BoolProperty(default=False)
     action: EnumProperty(items=[(k,k,'') for k in ('GROW','SHRINK','INVERT')])
     def execute(self,c):
-        ob=c.scene.mrs.projection_target
+        s=c.scene.mrs; ob=s.cleanup_target if self.cleanup else s.projection_target
+        if self.cleanup and not cleanup_is_ready(s):
+            self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
         if not ob or c.object!=ob or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting:
             self.report({'ERROR'},'作業メッシュをスカルプトモードにしてください'); return {'CANCELLED'}
         if self.action=='INVERT': return bpy.ops.paint.mask_flood_fill(mode='INVERT')
@@ -879,9 +897,12 @@ class MRS_OT_review_mask(bpy.types.Operator):
     bl_idname='mrs.review_mask'
     bl_label='Review extraction visibility'
     bl_options={'REGISTER','UNDO'}
+    cleanup: BoolProperty(default=False)
     action: EnumProperty(items=[(k,k,'') for k in ('MASKED','UNMASKED','SHOW')])
     def execute(self,c):
-        ob=c.scene.mrs.projection_target
+        s=c.scene.mrs; ob=s.cleanup_target if self.cleanup else s.projection_target
+        if self.cleanup and self.action!='SHOW' and not cleanup_is_ready(s):
+            self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
         if not ob or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'作業メッシュを選択してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'
@@ -894,13 +915,19 @@ class MRS_OT_review_mask(bpy.types.Operator):
                 mask=mesh.attributes.get('.sculpt_mask')
                 if not mask: raise ValueError('先にマスクを生成してください')
                 values=np.empty(len(mesh.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
-                selected=(values>=.5 if self.action=='MASKED' else values<.5)|mask_outline_band(mesh,values,c.scene.mrs.extract_overlap_steps)
-                allowed=clip_read(mesh,'mrs_distance_allowed',len(values)) if mesh.attributes.get('mrs_distance_allowed') else np.ones(len(values),dtype=bool)
-                selected &= allowed
+                if self.cleanup:
+                    # Exact complement: remove a face only if all its vertices are unmasked.
+                    selected=values>=.5
+                    allowed=np.ones(len(values),dtype=bool)
+                else:
+                    selected=(values>=.5 if self.action=='MASKED' else values<.5)|mask_outline_band(mesh,values,s.extract_overlap_steps)
+                    allowed=clip_read(mesh,'mrs_distance_allowed',len(values)) if mesh.attributes.get('mrs_distance_allowed') else np.ones(len(values),dtype=bool)
+                    selected &= allowed
                 hv[:]=True
                 for f in mesh.polygons:
                     ids=list(f.vertices)
                     keep=any(selected[i] for i in ids) and all(allowed[i] for i in ids)
+                    if self.cleanup and self.action=='UNMASKED': keep=not keep
                     hidden[f.index]=not keep
                     if keep: hv[ids]=False
             clip_attribute(mesh,'.hide_vert','POINT',hv)
@@ -918,11 +945,14 @@ class MRS_OT_extract_mask(bpy.types.Operator):
     bl_label='Extract mesh with outline band'
     bl_options={'REGISTER','UNDO'}
     masked: BoolProperty(default=False)
+    cleanup: BoolProperty(default=False)
     def execute(self,c):
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
-        ob=c.scene.mrs.projection_target
+        s=c.scene.mrs; ob=s.cleanup_target if self.cleanup else s.projection_target
+        if self.cleanup and (not self.masked or not cleanup_is_ready(s)):
+            self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
         if not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'} or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'投影先を指定し、ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
         if c.object!=ob or c.object.mode not in {'OBJECT','SCULPT'}:
@@ -935,26 +965,39 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             values=np.empty(len(ob.data.vertices),dtype=np.float32); mask.data.foreach_get('value',values)
             selected=values>=.5 if self.masked else values<.5
             # Recompute from current mask, so manual edits and inversion are safe.
-            band=mask_outline_band(ob.data,values,c.scene.mrs.extract_overlap_steps)
-            selected |= band
-            if ob.data.attributes.get('mrs_distance_allowed'):
-                selected &= clip_read(ob.data,'mrs_distance_allowed',len(selected))
+            if not self.cleanup:
+                band=mask_outline_band(ob.data,values,s.extract_overlap_steps)
+                selected |= band
+                if ob.data.attributes.get('mrs_distance_allowed'):
+                    selected &= clip_read(ob.data,'mrs_distance_allowed',len(selected))
             bm.from_mesh(ob.data); bm.verts.index_update()
             # Keep every original face touching the expanded selection.
-            allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
+            allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if not self.cleanup and ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
             remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
             if remove: bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
             if not bm.faces: raise ValueError('保護されていない面がありません')
-            newmesh=bpy.data.meshes.new(ob.data.name+'_Extract')
+            suffix='_Clean' if self.cleanup else '_Extract'
+            newmesh=bpy.data.meshes.new(ob.data.name+suffix)
             for mat in ob.data.materials: newmesh.materials.append(mat)
             bm.to_mesh(newmesh)
             for name in ('.sculpt_mask','mrs_outline_band','mrs_distance_allowed','mrs_hole_input'):
                 attr=newmesh.attributes.get(name)
                 if attr: newmesh.attributes.remove(attr)
+            # Review hides parts of the input; never inherit those hide flags in output.
+            for name in ('.hide_vert','.hide_edge','.hide_poly'):
+                attr=newmesh.attributes.get(name)
+                if attr: newmesh.attributes.remove(attr)
             newmesh.update()
-            newob=bpy.data.objects.new(ob.name+'_Extract',newmesh)
+            newob=bpy.data.objects.new(ob.name+suffix,newmesh)
             c.collection.objects.link(newob); newob.matrix_world=ob.matrix_world.copy()
+            if not self.cleanup:
+                s.cleanup_source=s.projection_source; s.cleanup_target=newob; s.cleanup_ready=False
+            else:
+                # Restore full visibility of the input after successful output.
+                clip_attribute(ob.data,'.hide_vert','POINT',np.zeros(len(ob.data.vertices),dtype=bool))
+                clip_attribute(ob.data,'.hide_poly','FACE',np.zeros(len(ob.data.polygons),dtype=bool))
+                ob.data.update(); ob.update_tag()
             self.report({'INFO'},f'抽出 / Extracted: {len(newmesh.polygons)} faces')
             return {'FINISHED'}
         except Exception as ex:
@@ -1499,7 +1542,6 @@ WORKFLOW_STEPS=(
     ('Invert mask','マスク反転'),
     ('Detect boundaries','非多様体境界の取得'),
     ('Limit to holes','境界基準でマスクを限定'),
-    ('Exclude existing surfaces','既存表面上のマスクを除外'),
     ('Adjust mask','マスクの微調整'),
     ('Review surfaces','抽出範囲の確認'),
     ('Extract surface','面を抽出'),
@@ -1580,12 +1622,6 @@ def draw_extraction_workflow(layout,c):
         row.operator('mrs.hole_limit',text=tr('Limit to holes','境界基準でマスクを限定'))
         body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
     elif step==5:
-        body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
-        body.label(text=tr('No distance cutoff','距離上限なし'))
-        row=body.row(); row.scale_y=1.4
-        row.operator('mrs.purge_overlap',text=tr('Exclude mask over existing surface','既存表面上のマスクを除外'))
-        body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
-    elif step==6:
         body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
         row=body.row(align=True)
         row.operator('mrs.native_mask_adjust',text=tr('Grow','拡大')).action='GROW'
@@ -1595,7 +1631,7 @@ def draw_extraction_workflow(layout,c):
         body.operator('mrs.review_mask',text=tr('Show all','全表示')).action='SHOW'
         body.label(text=tr('Standard Sculpt Mask brush works here','標準マスクブラシで手動調整'))
         body.label(text=tr('Close popup to edit in viewport','小窓を閉じても作業位置は保持'))
-    elif step==7:
+    elif step==6:
         body.prop(s,'extract_overlap_steps',text=tr('Mask outline width','マスク輪郭幅（両側・段数）'))
         body.operator('mrs.outline_mask',text=tr('Calculate outline band','マスク輪郭帯を生成'))
         body.operator('mrs.review_mask',text=tr('Review masked','マスク側のみ表示')).action='MASKED'
@@ -1626,6 +1662,132 @@ class MRS_PT_extraction_popup(bpy.types.Panel):
     bl_ui_units_x=17
     def draw(self,c):
         draw_extraction_workflow(self.layout,c)
+
+
+CLEANUP_STEPS=(
+    ('Choose meshes','メッシュの指定'),
+    ('Find redundant surfaces','既存表面上のゴミを判定'),
+    ('Adjust keep mask','残すマスクを微調整'),
+    ('Review result','残す面・除去する面の確認'),
+    ('Output cleaned mesh','ゴミ取り結果を出力'),
+)
+
+def cleanup_is_ready(s):
+    return bool(s.cleanup_ready and s.cleanup_target and s.cleanup_source and
+                s.cleanup_ready_target==s.cleanup_target and s.cleanup_ready_source==s.cleanup_source)
+
+class MRS_OT_cleanup_open(bpy.types.Operator):
+    bl_idname='mrs.cleanup_open'
+    bl_label='Surface cleanup workflow / ゴミ取り'
+    bl_options={'INTERNAL'}
+    def execute(self,c):
+        s=c.scene.mrs
+        if not s.cleanup_active: s.cleanup_step=0
+        if not s.cleanup_source: s.cleanup_source=s.projection_source
+        s.cleanup_active=True
+        if c.area: c.area.tag_redraw()
+        try: bpy.ops.wm.call_panel(name='MRS_PT_cleanup_popup',keep_open=True)
+        except RuntimeError: self.report({'INFO'},'サイドバーでゴミ取りを操作してください')
+        return {'FINISHED'}
+
+class MRS_OT_cleanup_nav(bpy.types.Operator):
+    bl_idname='mrs.cleanup_nav'
+    bl_label='Cleanup workflow navigation'
+    bl_options={'INTERNAL'}
+    action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
+    def execute(self,c):
+        s=c.scene.mrs
+        if self.action=='PREV': s.cleanup_step=max(0,s.cleanup_step-1)
+        elif self.action=='NEXT': s.cleanup_step=min(len(CLEANUP_STEPS)-1,s.cleanup_step+1)
+        elif self.action=='RESET': s.cleanup_step=0
+        else: s.cleanup_active=False
+        if c.area: c.area.tag_redraw()
+        return {'FINISHED'}
+
+class MRS_OT_cleanup_activate(bpy.types.Operator):
+    bl_idname='mrs.cleanup_activate'
+    bl_label='Activate extracted mesh / 抽出メッシュを作業対象にする'
+    bl_options={'INTERNAL'}
+    def execute(self,c):
+        ob=c.scene.mrs.cleanup_target
+        if not ob or ob.type!='MESH' or ob==c.scene.mrs.cleanup_source or not c.view_layer.objects.get(ob.name):
+            self.report({'ERROR'},'別々のメッシュを指定してください'); return {'CANCELLED'}
+        try:
+            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            ob.hide_set(False)
+            if not ob.visible_get(): raise ValueError('作業メッシュのコレクションを表示してください')
+            for item in c.selected_objects: item.select_set(False)
+            ob.select_set(True); c.view_layer.objects.active=ob
+            bpy.ops.object.mode_set(mode='SCULPT')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+def draw_cleanup_workflow(layout,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    if not s.cleanup_active:
+        layout.operator('mrs.cleanup_open',text=tr('Surface cleanup','ゴミ取り（既存表面上）'))
+        return
+    step=max(0,min(s.cleanup_step,len(CLEANUP_STEPS)-1))
+    box=layout.box()
+    row=box.row(align=True)
+    row.label(text=tr('Surface cleanup','ゴミ取り'),icon='MOD_BOOLEAN')
+    row.operator('mrs.cleanup_nav',text='',icon='X').action='CLOSE'
+    row=box.row(align=True)
+    for i in range(len(CLEANUP_STEPS)):
+        row.label(text=str(i+1) if i==step else '',icon='RADIOBUT_ON' if i==step else 'RADIOBUT_OFF')
+    box.label(text=f'{step+1} / {len(CLEANUP_STEPS)}  '+CLEANUP_STEPS[step][int(ja)])
+    body=box.column(align=True)
+    if step==0:
+        body.prop(s,'cleanup_source',text=tr('Reference (ZEISS)','基準（ZEISS）'))
+        body.prop(s,'cleanup_target',text=tr('Extracted CT','抽出済みCT'))
+        body.operator('mrs.cleanup_activate',text=tr('Activate extracted mesh','抽出メッシュを作業対象にする'))
+        body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','抽出済みの別メッシュを使用・Dyntopo OFF'))
+    elif step==1:
+        body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
+        body.label(text=tr('No distance cutoff; resets keep mask','距離上限なし・残すマスクを新規生成'))
+        row=body.row(); row.scale_y=1.4
+        row.operator('mrs.purge_overlap',text=tr('Find redundant surfaces','既存表面上のゴミを判定')).cleanup=True
+        body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
+        if cleanup_is_ready(s): body.label(text=tr('Keep mask available','残すマスクあり'),icon='CHECKMARK')
+    elif step==2:
+        body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
+        row=body.row(align=True)
+        for action,en,jp in (('GROW','Grow keep mask','残す範囲を拡大'),('SHRINK','Shrink keep mask','残す範囲を縮小')):
+            op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.cleanup=True
+        op=body.operator('mrs.review_mask',text=tr('Show all','全表示')); op.action='SHOW'; op.cleanup=True
+        body.label(text=tr('Masked = keep; standard Mask brush works','黒いマスク＝残す面・標準ブラシで調整'))
+    elif step==3:
+        for action,en,jp in (('MASKED','Show kept faces','残す面だけ表示'),('UNMASKED','Show removal faces','消す面だけ表示'),('SHOW','Show all','全表示')):
+            op=body.operator('mrs.review_mask',text=tr(en,jp)); op.action=action; op.cleanup=True
+        body.label(text=tr('Only faces with no masked vertex are removed','全頂点が非マスクの面だけ除去'))
+    else:
+        row=body.row(); row.scale_y=1.5
+        op=row.operator('mrs.extract_mask',text=tr('Output cleaned mesh','ゴミ取り結果を出力')); op.masked=True; op.cleanup=True
+        op=body.operator('mrs.review_mask',text=tr('Show all','全表示')); op.action='SHOW'; op.cleanup=True
+        body.label(text=tr('New _Clean object; input geometry kept','別の_Cleanメッシュを作成・元形状保持'))
+    if step>=2 and not cleanup_is_ready(s):
+        body.enabled=False
+        box.label(text=tr('Generate the keep mask first','先にゴミ取りマスクを生成'),icon='ERROR')
+    row=box.row(align=True)
+    back=row.row(align=True); back.enabled=step>0
+    back.operator('mrs.cleanup_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
+    if step<len(CLEANUP_STEPS)-1:
+        forward=row.row(align=True)
+        forward.enabled=(bool(s.cleanup_source and s.cleanup_target and s.cleanup_source!=s.cleanup_target) if step==0 else cleanup_is_ready(s))
+        forward.operator('mrs.cleanup_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
+    else: row.operator('mrs.cleanup_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
+    box.operator('mrs.cleanup_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
+
+class MRS_PT_cleanup_popup(bpy.types.Panel):
+    bl_label='Surface cleanup / ゴミ取り'
+    bl_idname='MRS_PT_cleanup_popup'
+    bl_space_type='VIEW_3D'
+    bl_region_type='HEADER'
+    bl_ui_units_x=17
+    def draw(self,c):
+        draw_cleanup_workflow(self.layout,c)
 
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
@@ -1662,13 +1824,16 @@ class MRS_PT_panel(bpy.types.Panel):
         row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
         if s.workflow_active:
             draw_extraction_workflow(l,c)
+        row=l.row(); row.scale_y=1.5
+        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
+        if s.cleanup_active: draw_cleanup_workflow(l,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area, then click the front side','マスク範囲を指定し、表にしたい側をクリック'))
             box.operator('mrs.orient_mask',text=tr('Choose front side','表にする側を指定'))
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_PT_panel)
 def register():
     global _mask_draw
     _mask_draw=None
