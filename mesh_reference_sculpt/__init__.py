@@ -2616,6 +2616,9 @@ class MRS_OT_compare_calculate(bpy.types.Operator):
             labels[~valid]=4
             yield 96,'Applying comparison colors'
             # Only write after all expensive computation has completed.
+            if s.compare_display!=ob:
+                prev=mesh.color_attributes.active_color
+                if not prev or prev.name!=_COMPARE_COLOR: ob[_COMPARE_PREV]=prev.name if prev else ''
             attr=mesh.attributes.get(_COMPARE_ATTR)
             if not attr: attr=mesh.attributes.new(_COMPARE_ATTR,'INT','FACE')
             col=mesh.color_attributes.get(_COMPARE_COLOR)
@@ -2748,6 +2751,8 @@ def draw_provenance(box,c):
             box.label(text=s.provenance_output.name,icon='CHECKMARK')
             box.operator('mrs.provenance_recolor',text=tr('Update colors only','色だけ更新'))
         box.label(text=tr('Save BLEND or export OBJ+MTL / PLY','BLEND保存・OBJ+MTL / PLY出力対応'))
+    if step in (0,3) and s.compare_display:
+        box.operator('mrs.compare_display',text=tr('Hide comparison colors','比較色を非表示')).action='HIDE'
     box.separator()
     row=box.row(align=True)
     if step>0: row.operator('mrs.provenance_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').step=step-1
@@ -2757,7 +2762,8 @@ def draw_provenance(box,c):
 class MRS_PT_provenance_popup(bpy.types.Panel):
     bl_label='Color classification / 色分け'
     bl_idname='MRS_PT_provenance_popup'
-    bl_space_type='VIEW_3D'; bl_region_type='WINDOW'
+    bl_space_type='VIEW_3D'; bl_region_type='HEADER'
+    bl_ui_units_x=17
     def draw(self,c): draw_provenance(self.layout,c)
 
 class MRS_PT_panel(bpy.types.Panel):
