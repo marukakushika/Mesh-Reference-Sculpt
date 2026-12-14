@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,29,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,30,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -33,6 +33,13 @@ class MRSSettings(bpy.types.PropertyGroup):
     provenance_use_normals: BoolProperty(default=False,description='OFFは三角面までの距離のみ。ONは法線角度も比較する。位置が近くても角度差で修正扱いになる場合がある。変更後は再計算・再出力')
     show_numeric_help: BoolProperty(default=True,description='数値の下に増減の効果を表示。OFFでもマウスオーバーで詳細を確認可能')
     provenance_normal: FloatProperty(default=30,min=0,max=90,description="法線比較ON時の角度許容差（度）。大きいほど角度差を許容。表裏反転だけは区別しない。変更後は再計算・再出力")
+    show_clone: BoolProperty(default=False,description='画像編集のコピースタンプのように表面の凹凸を転写する独立ツール')
+    clone_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='任意のコピー元メッシュ。空欄なら現在の作業メッシュ自身。コピー元はCtrlクリック時の形状を保持')
+    clone_radius: FloatProperty(default=1.0,min=.000001,precision=4,description='ブラシの半径（ワールド座標単位）。大きいほど広い範囲を転写する。実行中は [ / ] で変更可能')
+    clone_strength: FloatProperty(default=1.0,min=0,max=1,subtype='FACTOR',description='凹凸の転写率。1は目標の凹凸に合わせ、0は変形なし。小さくすると元の形状を多く残す。マスクと境界のぼかしも反映')
+    clone_falloff: FloatProperty(default=.25,min=0,max=1,subtype='FACTOR',description='ブラシ半径に対する境界ぼかし帯の割合。0はぼかしなし、1は中心から外周まで滑らかに減衰。大きいほど広くなじませる')
+    clone_depth: FloatProperty(default=2.0,min=.000001,precision=4,description='コピー元と転写先の基準接平面から法線方向へ探索する片側の最大距離（ワールド座標単位）。大きいほど深い凹凸も対象になるが別の壁を拾いやすい。小さいと深い凹凸はスキップ')
+    clone_protect_mask: BoolProperty(default=True,description='ONで既存スカルプトマスクを保護。完全マスク頂点は移動せず、部分マスクは転写量を減らす')
     show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
     show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
@@ -2805,6 +2812,305 @@ class MRS_PT_provenance_popup(bpy.types.Panel):
     bl_ui_units_x=17
     def draw(self,c): draw_provenance(self.layout,c)
 
+
+# Local surface clone: fixed tangent charts for each stroke, source snapshot
+# frozen at Ctrl-click. No sculpt brush registration or global keymap.
+def clone_geometry(ob):
+    xyz,tris=provenance_read(ob)
+    mesh=ob.data
+    parents=np.empty(len(tris),dtype=np.int32)
+    mesh.loop_triangles.foreach_get('polygon_index',parents)
+    hidden=np.empty(len(mesh.polygons),dtype=bool)
+    mesh.polygons.foreach_get('hide',hidden)
+    tris=tris[~hidden[parents]]
+    if not len(tris): raise ValueError('表示されている面がありません')
+    return xyz,provenance_tree(xyz,tris)
+
+def clone_frame(point,normal,view_right):
+    n=normal.normalized()
+    x=view_right-n*view_right.dot(n)
+    if x.length_squared<1e-12:
+        v=Vector((1,0,0)) if abs(n.x)<.9 else Vector((0,1,0))
+        x=v-n*v.dot(n)
+    x.normalize()
+    return point.copy(),x,n.cross(x).normalized(),n
+
+def clone_height(tree,frame,u,v,depth):
+    p,x,y,n=frame
+    base=p+x*u+y*v
+    q,normal,idx,d=tree.ray_cast(base+n*depth,-n,2*depth)
+    if q is None or normal is None or abs(normal.dot(n))<.08: return None
+    return (q-base).dot(n)
+
+class MRS_OT_clone_surface(bpy.types.Operator):
+    bl_idname='mrs.clone_surface'
+    bl_label='Surface clone stamp / 形状コピースタンプ'
+    bl_description='Ctrlクリックでコピー元を指定し、左ドラッグで凹凸を転写。ブラシ移動とともにコピー元も移動。Enterで確定、Escで全取消、Ctrl+Zで直前のストロークを取り消す。既存マスクを保護可能'
+    bl_options={'REGISTER','UNDO'}
+    def invoke(self,c,e):
+        ob=c.object; s=c.scene.mrs
+        if not c.area or c.area.type!='VIEW_3D' or not ob or ob.type!='MESH' or ob.mode not in {'OBJECT','SCULPT'}:
+            self.report({'ERROR'},'転写先メッシュを選択し、Object / Sculpt Modeで実行してください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
+        src=s.clone_source or ob
+        if src!=ob and (src.type!='MESH' or src.mode!='OBJECT' or src.data==ob.data):
+            self.report({'ERROR'},'コピー元には別の独立したObject Modeメッシュを指定してください'); return {'CANCELLED'}
+        if ob.data.users!=1 or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'単独ユーザーのメッシュを使用し、DyntopoをOFFにしてください'); return {'CANCELLED'}
+        self.ob=ob; self.src=src; self.area=c.area
+        self.region=next((r for r in c.area.regions if r.type=='WINDOW'),None)
+        self.rv=c.space_data.region_3d
+        if not self.region or not self.rv:
+            self.report({'ERROR'},'通常の3Dビューで実行してください'); return {'CANCELLED'}
+        self.sculpt=ob.mode=='SCULPT'; self.handle=None
+        self.start=None; self.source_frame=None; self.source_tree=None
+        self.hover=None; self.source_cursor=None; self.dragging=False
+        self.undo=[]; self.redo=[]; self.stroke_old={}; self.stroke_weights={}
+        self.changed=False; self.radius=float(s.clone_radius)
+        self.strength=float(s.clone_strength); self.falloff=float(s.clone_falloff)
+        self.depth=float(s.clone_depth); self.protect=bool(s.clone_protect_mask)
+        try:
+            if self.sculpt: bpy.ops.object.mode_set(mode='OBJECT')
+            self.mesh=ob.data
+            self.start=np.empty(len(self.mesh.vertices)*3,dtype=np.float32)
+            self.mesh.vertices.foreach_get('co',self.start)
+            self.start=self.start.reshape(-1,3)
+            self.matrix=ob.matrix_world.copy(); self.inv=self.matrix.inverted()
+            self.refresh_target()
+            self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_clone,(),'WINDOW','POST_VIEW')
+            _bridge_preview_handlers.add(self.handle)
+            self.header()
+            c.window_manager.modal_handler_add(self)
+            return {'RUNNING_MODAL'}
+        except Exception as ex:
+            self.finish(c)
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+    def refresh_target(self):
+        self.xyz,self.target_tree=clone_geometry(self.ob)
+
+    def header(self):
+        self.area.header_text_set(f'形状コピー | Ctrl+クリック: コピー元 | 左ドラッグ: 転写 | [ / ]: 半径 {self.radius:.4g} | Ctrl+Z: Undo | Enter: 確定 | Esc: 取消')
+        self.area.tag_redraw()
+
+    def xy(self,e):
+        return (e.mouse_x-self.region.x,e.mouse_y-self.region.y)
+
+    def inside(self,xy):
+        return 0<=xy[0]<self.region.width and 0<=xy[1]<self.region.height
+
+    def pick(self,tree,xy):
+        direction=vu.region_2d_to_vector_3d(self.region,self.rv,xy)
+        origin=vu.region_2d_to_origin_3d(self.region,self.rv,xy)
+        p,n,idx,d=tree.ray_cast(origin,direction)
+        if p is None or n is None or n.length_squared<1e-20: return None
+        if n.dot(direction)>0: n=-n
+        return p,n.normalized()
+
+    def capture(self,xy):
+        _,tree=clone_geometry(self.src)
+        hit=self.pick(tree,xy)
+        if not hit: raise ValueError('コピー元の表面をCtrlクリックしてください')
+        frame=clone_frame(*hit,self.rv.view_rotation@Vector((1,0,0)))
+        h=clone_height(tree,frame,0.,0.,self.depth)
+        if h is None or abs(h)>max(1e-6,self.depth*1e-4):
+            raise ValueError('別の面が探索範囲に入っています。最大探索距離を小さくしてください')
+        self.source_tree=tree; self.source_frame=frame
+        self.source_cursor=hit[0]
+        self.header()
+
+    def begin_stroke(self,xy):
+        if self.source_frame is None: raise ValueError('先にCtrlクリックでコピー元を指定してください')
+        hit=self.pick(self.target_tree,xy)
+        if not hit: return
+        frame=clone_frame(*hit,self.rv.view_rotation@Vector((1,0,0)))
+        h=clone_height(self.target_tree,frame,0.,0.,self.depth)
+        if h is None or abs(h)>max(1e-6,self.depth*1e-4):
+            raise ValueError('転写先の別の面が探索範囲に入っています。探索距離を小さくしてください')
+        self.target_frame=frame
+        mesh=self.mesh; n=len(mesh.vertices)
+        self.stroke_local=np.empty(n*3,dtype=np.float32)
+        mesh.vertices.foreach_get('co',self.stroke_local); self.stroke_local=self.stroke_local.reshape(-1,3)
+        self.mask=np.zeros(n,dtype=np.float32)
+        attr=mesh.attributes.get('.sculpt_mask')
+        if self.protect and attr and attr.domain=='POINT': attr.data.foreach_get('value',self.mask)
+        hidden=np.empty(n,dtype=bool); mesh.vertices.foreach_get('hide',hidden)
+        self.kd=KDTree(n)
+        for i,p in enumerate(self.xyz): self.kd.insert(p,i)
+        self.kd.balance(); self.hidden=hidden
+        self.stroke_old={}; self.stroke_weights={}
+        self.dragging=True; self.last_xy=xy; self.last_hit=hit[0]
+        self.dab(hit)
+
+    def dab(self,hit):
+        import math
+        p,n=hit; anchor,x,y,axis=self.target_frame
+        delta=p-anchor; u0=delta.dot(x); v0=delta.dot(y)
+        sp,sx,sy,sn=self.source_frame
+        h0=clone_height(self.source_tree,self.source_frame,u0,v0,self.depth)
+        self.source_cursor=sp+sx*u0+sy*v0+(sn*h0 if h0 is not None else Vector((0,0,0)))
+        self.hover=hit
+        # Fixed charts preserve the same source-to-target mapping throughout a stroke.
+        # Check target visibility in its chart to avoid moving the wall behind it.
+        if h0 is None: return
+        radius=self.radius; eps=max(1e-7,min(radius*.01,self.depth*.01))
+        touched=False
+        for q,i,dist in self.kd.find_range(p,radius):
+            if self.hidden[i] or self.mask[i]>=.999999: continue
+            rel=q-anchor; u=rel.dot(x); v=rel.dot(y); z=rel.dot(axis)
+            r=math.hypot(u-u0,v-v0)/radius
+            if r>=1 or abs(z)>self.depth: continue
+            if self.falloff>0:
+                t=max(0.,min(1.,(1.-r)/self.falloff)); fall=t*t*(3.-2.*t)
+            else: fall=1.
+            w=self.strength*fall*(1.-max(0.,min(1.,float(self.mask[i]))))
+            if w<=self.stroke_weights.get(i,0.)+1e-8: continue
+            zt=clone_height(self.target_tree,self.target_frame,u,v,self.depth)
+            if zt is None or abs(zt-z)>eps: continue
+            zs=clone_height(self.source_tree,self.source_frame,u,v,self.depth)
+            if zs is None: continue
+            displacement=(zs-z)*w
+            self.stroke_weights[i]=w
+            if abs(displacement)<1e-10 and i not in self.stroke_old: continue
+            if i not in self.stroke_old: self.stroke_old[i]=self.stroke_local[i].copy()
+            self.mesh.vertices[i].co=self.inv@(q+axis*displacement)
+            touched=True
+        if touched:
+            self.mesh.update(); self.ob.update_tag(); self.changed=True
+
+    def move_stroke(self,xy):
+        hit=self.pick(self.target_tree,xy)
+        if hit is None: return
+        distance=(hit[0]-self.last_hit).length
+        if distance<self.radius*.10:
+            self.hover=hit; return
+        import math
+        count=max(1,min(24,int(math.ceil(distance/max(1e-9,self.radius*.18)))))
+        a=self.last_xy
+        for j in range(1,count+1):
+            f=j/count; pos=(a[0]+(xy[0]-a[0])*f,a[1]+(xy[1]-a[1])*f)
+            h=self.pick(self.target_tree,pos)
+            if h: self.dab(h)
+        self.last_xy=xy; self.last_hit=hit[0]
+
+    def end_stroke(self):
+        if not self.dragging: return
+        self.dragging=False
+        if self.stroke_old:
+            new={i:self.mesh.vertices[i].co.copy() for i in self.stroke_old}
+            self.undo.append((self.stroke_old,new)); self.undo=self.undo[-20:]; self.redo.clear()
+            self.refresh_target()
+        self.stroke_old={}; self.stroke_weights={}
+        self.kd=None; self.stroke_local=None; self.mask=None; self.hidden=None
+
+    def undo_stroke(self,redo=False):
+        stack=self.redo if redo else self.undo
+        if not stack: return
+        old,new=stack.pop()
+        for i,p in (new if redo else old).items(): self.mesh.vertices[i].co=p
+        (self.undo if redo else self.redo).append((old,new))
+        self.mesh.update(); self.ob.update_tag(); self.refresh_target()
+
+    def _draw_clone(self):
+        if bpy.context.area!=self.area: return
+        import math
+        shader=gpu.shader.from_builtin('UNIFORM_COLOR')
+        gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('NONE')
+        try:
+            def ring(p,n,color):
+                _,x,y,_=clone_frame(p,n,self.rv.view_rotation@Vector((1,0,0)))
+                pts=[p+self.radius*(x*math.cos(2*math.pi*i/48)+y*math.sin(2*math.pi*i/48)) for i in range(49)]
+                shader.bind(); shader.uniform_float('color',color)
+                batch_for_shader(shader,'LINE_STRIP',{'pos':pts}).draw(shader)
+                batch_for_shader(shader,'LINES',{'pos':[p-x*self.radius*.13,p+x*self.radius*.13,p-y*self.radius*.13,p+y*self.radius*.13]}).draw(shader)
+            if self.source_frame:
+                ring(self.source_cursor if self.source_cursor is not None else self.source_frame[0],self.source_frame[3],(.15,.65,1.,.95))
+            if self.hover: ring(self.hover[0],self.hover[1],(1.,.65,.15,.95))
+        finally:
+            gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
+
+    def finish(self,c):
+        if self.handle is not None and self.handle in _bridge_preview_handlers:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW')
+            _bridge_preview_handlers.discard(self.handle)
+        self.handle=None
+        try:
+            if self.sculpt and c.object==self.ob and self.ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+        finally:
+            if self.area: self.area.header_text_set(None); self.area.tag_redraw()
+
+    def cancel_session(self,c):
+        if self.changed and self.start is not None and self.ob.mode=='OBJECT' and self.ob.data==self.mesh and len(self.mesh.vertices)==len(self.start):
+            self.mesh.vertices.foreach_set('co',self.start.reshape(-1)); self.mesh.update(); self.ob.update_tag()
+        self.finish(c)
+        return {'CANCELLED'}
+
+    def cancel(self,c):
+        self.cancel_session(c)
+
+    def modal(self,c,e):
+        try:
+            if c.object!=self.ob or self.ob.mode!='OBJECT' or self.ob.data!=self.mesh or len(self.mesh.vertices)!=len(self.start):
+                self.report({'ERROR'},'作業対象が変わったため終了します')
+                return self.cancel_session(c)
+            if e.type=='ESC' and e.value=='PRESS': return self.cancel_session(c)
+            if e.type in {'RET','NUMPAD_ENTER'} and e.value=='PRESS':
+                self.end_stroke()
+                c.scene.mrs.clone_radius=self.radius
+                self.finish(c); return {'FINISHED'} if self.changed else {'CANCELLED'}
+            if e.type=='Z' and e.ctrl and e.value=='PRESS':
+                if not self.dragging: self.undo_stroke(e.shift)
+                self.area.tag_redraw(); return {'RUNNING_MODAL'}
+            if e.type in {'LEFT_BRACKET','RIGHT_BRACKET'} and e.value=='PRESS' and not self.dragging:
+                self.radius=max(.000001,self.radius*(1.2 if e.type=='RIGHT_BRACKET' else 1/1.2)); self.header(); return {'RUNNING_MODAL'}
+            if e.type in {'MIDDLEMOUSE','WHEELUPMOUSE','WHEELDOWNMOUSE','WHEELINMOUSE','WHEELOUTMOUSE','TRACKPADPAN','TRACKPADZOOM','NDOF_MOTION'}:
+                return {'RUNNING_MODAL'} if self.dragging else {'PASS_THROUGH'}
+            xy=self.xy(e)
+            if e.type=='LEFTMOUSE' and e.value=='RELEASE' and self.dragging:
+                if self.inside(xy): self.move_stroke(xy)
+                self.end_stroke(); self.area.tag_redraw(); return {'RUNNING_MODAL'}
+            if not self.inside(xy): return {'RUNNING_MODAL'}
+            if e.type=='LEFTMOUSE' and e.value=='PRESS':
+                if e.ctrl: self.capture(xy)
+                else: self.begin_stroke(xy)
+            elif e.type=='MOUSEMOVE':
+                if self.dragging: self.move_stroke(xy)
+                else:
+                    self.hover=self.pick(self.target_tree,xy)
+                    if self.source_frame: self.source_cursor=self.source_frame[0]
+                self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        except ValueError as ex:
+            self.report({'WARNING'},str(ex))
+            if self.dragging:
+                try: self.end_stroke()
+                except Exception: return self.cancel_session(c)
+            return {'RUNNING_MODAL'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return self.cancel_session(c)
+
+def draw_clone_tools(box,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    box.prop(s,'clone_source',text=tr('Source (optional)','コピー元（任意）'))
+    box.label(text=tr('Blank: copy from active mesh','空欄なら作業メッシュ自身からコピー'))
+    box.prop(s,'clone_radius',text=tr('Radius','ブラシ半径'))
+    if s.show_numeric_help and ja: box.label(text='大きい＝広い範囲（実距離）')
+    box.prop(s,'clone_strength',text=tr('Strength','転写の強さ'))
+    if s.show_numeric_help and ja: box.label(text='大きい＝コピー元の凹凸に近づく')
+    box.prop(s,'clone_falloff',text=tr('Edge fade','境界のぼかし'))
+    if s.show_numeric_help and ja: box.label(text='大きい＝広くなじませる')
+    box.prop(s,'clone_depth',text=tr('Search depth (one side)','最大探索距離（片側）'))
+    if s.show_numeric_help and ja: box.label(text='大きい＝深い凹凸も転写・裏面注意')
+    box.prop(s,'clone_protect_mask',text=tr('Protect masked vertices','既存マスクを保護'))
+    row=box.row(); row.scale_y=1.4
+    row.operator('mrs.clone_surface',text=tr('Start clone stamp','形状コピースタンプを開始'))
+    box.label(text=tr('Ctrl click: source / LMB drag: clone','Ctrlクリック：コピー元／左ドラッグ：転写'))
+    box.label(text=tr('Enter: finish / Esc: cancel','Enter：確定／Esc：全取消'))
+    box.label(text=tr('Ctrl+Z: stroke undo / [ ]: radius','Ctrl+Z：1筆戻る／[ ]：半径'))
+    box.label(text=tr('Local relief only; does not create faces','局所凹凸の転写・新規面は作らない'),icon='INFO')
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -2841,6 +3147,8 @@ class MRS_PT_panel(bpy.types.Panel):
             numeric_help(box,s,'bridge_spacing')
             box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
             box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
+        box=section('clone','Surface clone stamp','形状コピースタンプ')
+        if box is not None: draw_clone_tools(box,c)
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
         if s.workflow_active:
@@ -2866,7 +3174,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_OT_clone_surface,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
