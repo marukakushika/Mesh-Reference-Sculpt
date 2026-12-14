@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,26,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,27,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -9,6 +9,23 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 
 class MRSSettings(bpy.types.PropertyGroup):
+
+    show_provenance: BoolProperty(default=False,description='修正前後の4メッシュを比較して由来を色分けする')
+    provenance_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='A: ZEISS修正前の原本')
+    provenance_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='B: CT修正前の原本')
+    provenance_ap: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="A': ZEISS穴埋め・形状修正後")
+    provenance_bp: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="B': CT抽出・形状修正後")
+    provenance_final: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='任意：接合済み最終メッシュ。指定時はその形状をコピーして色分けする。未指定時は修正後2メッシュを一つのオブジェクトにまとめる')
+    provenance_output: PointerProperty(type=bpy.types.Object,description='直前に生成した色分け済みメッシュ')
+    provenance_color_a: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.18,.50,.8),description='ZEISS原本と幾何形状が一致する面の色')
+    provenance_color_b: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.44,.31,.68),description='CT原本と幾何形状が一致する面の色')
+    provenance_color_ap: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.9,.55,.14),description='ZEISS修正後に追加・変形されたと推定する面の色')
+    provenance_color_bp: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.83,.25,.40),description='CT修正後に追加・変形されたと推定する面の色')
+    provenance_color_unknown: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.45,.45,.45),description='修正後2メッシュのどちらにも対応しない面、または由来が曖昧な面の色')
+    provenance_tolerance: FloatProperty(default=.05,min=.000001,precision=5,description='修正前と修正後の面を同一形状とみなす最大距離。ワールド座標単位')
+    provenance_match: FloatProperty(default=.1,min=.000001,precision=5,description='最終メッシュと修正後メッシュの対応を認める最大距離。ワールド座標単位')
+    provenance_tie: FloatProperty(default=.005,min=0,precision=5,description='最終面からA修正後とB修正後までの距離差がこの値以下の場合は由来不明とする')
+    provenance_normal: FloatProperty(default=30,min=0,max=90,description='比較する面の法線の角度許容差（度）。表裏の反転だけでは形状変更とみなさない')
     show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
     show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
@@ -2306,6 +2323,212 @@ def draw_boundary_tools(box,c):
     sub.prop(s,'show_guide',text=tr('Estimated surface guide','推定表面ガイド'),icon='TRIA_DOWN' if s.show_guide else 'TRIA_RIGHT',emboss=False)
     if s.show_guide: draw_guide_workflow(sub,c)
 
+
+# Provenance is an inferred geometric classification, not edit history.
+PROVENANCE_NAMES=('ZEISS_original','CT_original','ZEISS_modified','CT_modified','Uncertain_or_seam')
+PROVENANCE_JA=('ZEISS実測由来','CT実測由来','ZEISS修正','CT修正','不明・接合')
+PROVENANCE_COLORS=('provenance_color_a','provenance_color_b','provenance_color_ap','provenance_color_bp','provenance_color_unknown')
+
+def provenance_read(ob):
+    if not ob or ob.type!='MESH' or ob.mode!='OBJECT':
+        raise ValueError('4メッシュと任意の最終メッシュをObject Modeで指定してください')
+    if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys:
+        raise ValueError(ob.name+': モディファイアを適用したメッシュを使用してください')
+    mesh=ob.data; mesh.calc_loop_triangles()
+    xyz=np.empty(len(mesh.vertices)*3,dtype=np.float32)
+    mesh.vertices.foreach_get('co',xyz)
+    transform=np.array(ob.matrix_world,dtype=np.float64)
+    if abs(np.linalg.det(transform[:3,:3]))<1e-20:
+        raise ValueError(ob.name+': スケールが不正です')
+    xyz=xyz.reshape(-1,3).astype(np.float64)@transform[:3,:3].T+transform[:3,3]
+    if not np.isfinite(xyz).all(): raise ValueError(ob.name+': 不正な座標')
+    tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices',tris); tris=tris.reshape(-1,3)
+    if not len(tris): raise ValueError(ob.name+': 面がありません')
+    if np.linalg.det(transform[:3,:3])<0: tris=tris[:,[0,2,1]]
+    return xyz,tris
+
+def provenance_tree(xyz,tris):
+    return BVHTree.FromPolygons(xyz.tolist(),tris.tolist(),all_triangles=True)
+
+def provenance_samples(p):
+    # Three corners inset from edges, three edge midpoints and centroid.
+    # Sampling the interior also detects holes bridged by new triangles.
+    return (p.mean(axis=0),
+            .8*p[0]+.1*p[1]+.1*p[2],
+            .1*p[0]+.8*p[1]+.1*p[2],
+            .1*p[0]+.1*p[1]+.8*p[2],
+            .5*p[0]+.5*p[1],.5*p[1]+.5*p[2],.5*p[2]+.5*p[0])
+
+def provenance_error(tree,samples,normal,limit,cosine):
+    maximum=0.
+    for pt in samples:
+        q,n,index,d=tree.find_nearest(Vector(pt),limit)
+        if q is None or n is None or abs(n.dot(normal))<cosine:
+            return float('inf')
+        maximum=max(maximum,d)
+    return maximum
+
+def provenance_materials(mesh,s):
+    # Per-face material slots plus a real corner color attribute for PLY.
+    for name,prop in zip(PROVENANCE_NAMES,PROVENANCE_COLORS):
+        mat=bpy.data.materials.new('MRS '+name)
+        rgba=(*getattr(s,prop),1.)
+        mat.diffuse_color=rgba; mat.use_nodes=True
+        node=mat.node_tree.nodes.get('Principled BSDF')
+        if node: node.inputs['Base Color'].default_value=rgba
+        mesh.materials.append(mat)
+
+def provenance_apply(mesh,labels,s):
+    labels=np.asarray(labels,dtype=np.int32)
+    mesh.polygons.foreach_set('material_index',labels)
+    attr=mesh.attributes.new('mrs_provenance','INT','FACE')
+    attr.data.foreach_set('value',labels)
+    color=mesh.color_attributes.new(name='MRS_Provenance',type='FLOAT_COLOR',domain='CORNER')
+    loop_count=np.empty(len(mesh.polygons),dtype=np.int32)
+    mesh.polygons.foreach_get('loop_total',loop_count)
+    palette=np.array([(*getattr(s,k),1.) for k in PROVENANCE_COLORS],dtype=np.float32)
+    rgba=palette[np.repeat(labels,loop_count)]
+    color.data.foreach_set('color',rgba.reshape(-1))
+    mesh.color_attributes.active_color=color
+    mesh.update()
+
+class MRS_OT_provenance_generate(bpy.types.Operator):
+    bl_idname='mrs.provenance_generate'
+    bl_label='Generate colored mesh / 色分け済み統合メッシュを生成'
+    bl_description='修正前後の4メッシュを面との距離で比較し、色と面ごとの由来IDを保存した別メッシュを作成します。Escで中断。元データは変更しません'
+    bl_options={'REGISTER','UNDO'}
+    execute=MRS_OT_hole_limit.execute
+    modal=MRS_OT_hole_limit.modal
+    _finish=MRS_OT_hole_limit._finish
+    def _process(self,c):
+        import math
+        s=c.scene.mrs; out=None; mesh=None
+        try:
+            if c.mode!='OBJECT': raise ValueError('Object Modeで実行してください')
+            if not c.preferences.edit.use_global_undo: raise ValueError('Global Undoを有効にしてください')
+            inputs=[s.provenance_a,s.provenance_b,s.provenance_ap,s.provenance_bp]
+            if any(o is None for o in inputs): raise ValueError('修正前後の4メッシュを登録してください')
+            if len(set(o.as_pointer() for o in inputs))!=4: raise ValueError('4つの別オブジェクトを指定してください')
+            tol=float(s.provenance_tolerance); match=float(s.provenance_match)
+            tie=float(s.provenance_tie); cosine=math.cos(math.radians(s.provenance_normal))
+            yield 2,'Reading original surfaces'
+            ax,at=provenance_read(inputs[0]); bx,bt=provenance_read(inputs[1])
+            a=provenance_tree(ax,at); b=provenance_tree(bx,bt)
+            del ax,at,bx,bt
+            yield 10,'Reading modified surfaces'
+            apx,apt=provenance_read(inputs[2]); bpx,bpt=provenance_read(inputs[3])
+            final=s.provenance_final
+            if final:
+                xyz,tris=provenance_read(final)
+                ap=provenance_tree(apx,apt); bp=provenance_tree(bpx,bpt)
+                del apx,apt,bpx,bpt
+                split=0
+            else:
+                split=len(apt)
+                xyz=np.concatenate((apx,bpx),axis=0)
+                tris=np.concatenate((apt,bpt+len(apx)),axis=0)
+                del apx,apt,bpx,bpt
+            labels=np.full(len(tris),4,dtype=np.int32)
+            for i,t in enumerate(tris):
+                if i%1500==0: yield 15+75*i/max(1,len(tris)),f'Classifying faces {i}/{len(tris)}'
+                p=xyz[t]; n=np.cross(p[1]-p[0],p[2]-p[0]); norm=float(np.linalg.norm(n))
+                if norm<=1e-20: continue
+                normal=Vector(n/norm); samples=provenance_samples(p)
+                if final:
+                    da=provenance_error(ap,samples,normal,match,cosine)
+                    db=provenance_error(bp,samples,normal,match,cosine)
+                    if not math.isfinite(min(da,db)): continue
+                    if math.isfinite(da) and math.isfinite(db) and abs(da-db)<=tie: continue
+                    side=0 if da<db else 1
+                else: side=0 if i<split else 1
+                err=provenance_error(a if side==0 else b,samples,normal,tol,cosine)
+                labels[i]=side if math.isfinite(err) else side+2
+            yield 92,'Creating colored mesh'
+            mesh=bpy.data.meshes.new('MRS Provenance')
+            mesh.from_pydata(xyz.tolist(),[],tris.tolist()); mesh.update()
+            if mesh.validate(verbose=False): raise ValueError('不正な面があるため生成を中止しました')
+            if len(mesh.polygons)!=len(labels): raise ValueError('面数が変化しました')
+            provenance_materials(mesh,s); provenance_apply(mesh,labels,s)
+            out=bpy.data.objects.new('MRS Colored Mesh',mesh); c.collection.objects.link(out)
+            out['mrs_provenance_output']=1
+            out['mrs_provenance_legend']=json.dumps({str(i):name for i,name in enumerate(PROVENANCE_NAMES)})
+            out['mrs_provenance_inputs']=json.dumps([o.name for o in inputs]+([final.name] if final else []),ensure_ascii=False)
+            out['mrs_provenance_tolerance']=tol
+            out['mrs_provenance_match']=match
+            out['mrs_provenance_tie']=tie
+            out['mrs_provenance_normal_degrees']=float(s.provenance_normal)
+            counts=np.bincount(labels,minlength=5)
+            out['mrs_provenance_counts']=[int(x) for x in counts]
+            s.provenance_output=out
+            for ob in c.selected_objects: ob.select_set(False)
+            out.select_set(True); c.view_layer.objects.active=out
+            if c.space_data.type=='VIEW_3D':
+                c.space_data.shading.color_type='MATERIAL'
+                c.space_data.overlay.show_face_orientation=False
+            self.report({'INFO'},' / '.join(f'{name}: {num}' for name,num in zip(PROVENANCE_JA,counts)))
+            return {'FINISHED'}
+        except Exception as ex:
+            if out: bpy.data.objects.remove(out,do_unlink=True)
+            if mesh and not mesh.users: bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_provenance_recolor(bpy.types.Operator):
+    bl_idname='mrs.provenance_recolor'
+    bl_label='Update colors / 色だけ更新'
+    bl_description='計算済みの由来IDを使って色だけ更新します。距離の再計算や頂点移動はしません'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ob=s.provenance_output
+        if not ob or not ob.get('mrs_provenance_output') or ob.mode!='OBJECT':
+            self.report({'ERROR'},'色分け結果をObject Modeで指定してください'); return {'CANCELLED'}
+        mesh=ob.data; attr=mesh.attributes.get('mrs_provenance')
+        color=mesh.color_attributes.get('MRS_Provenance')
+        if not attr or attr.domain!='FACE' or not color or color.domain!='CORNER' or len(mesh.materials)!=5:
+            self.report({'ERROR'},'由来属性または材質が変更されています'); return {'CANCELLED'}
+        labels=np.empty(len(mesh.polygons),dtype=np.int32); attr.data.foreach_get('value',labels)
+        if np.any((labels<0)|(labels>4)):
+            self.report({'ERROR'},'由来IDが不正です'); return {'CANCELLED'}
+        for mat,k in zip(mesh.materials,PROVENANCE_COLORS):
+            rgba=(*getattr(s,k),1.)
+            mat.diffuse_color=rgba
+            node=mat.node_tree.nodes.get('Principled BSDF') if mat.use_nodes else None
+            if node: node.inputs['Base Color'].default_value=rgba
+        counts=np.empty(len(mesh.polygons),dtype=np.int32); mesh.polygons.foreach_get('loop_total',counts)
+        palette=np.array([(*getattr(s,k),1.) for k in PROVENANCE_COLORS],dtype=np.float32)
+        color.data.foreach_set('color',palette[np.repeat(labels,counts)].reshape(-1))
+        mesh.polygons.foreach_set('material_index',labels); mesh.update()
+        return {'FINISHED'}
+
+def draw_provenance(box,c):
+    s=c.scene.mrs; ja=s.language=='JA'
+    def tr(en,jp): return jp if ja else en
+    for prop,col,en,jp in (
+        ('provenance_a','provenance_color_a','A: ZEISS original','A：ZEISS原本'),
+        ('provenance_b','provenance_color_b','B: CT original','B：CT原本'),
+        ('provenance_ap','provenance_color_ap',"A': ZEISS modified","A'：ZEISS修正後"),
+        ('provenance_bp','provenance_color_bp',"B': CT modified","B'：CT修正後")):
+        box.label(text=tr(en,jp))
+        row=box.row(align=True); split=row.split(factor=.78,align=True)
+        split.prop(s,prop,text=''); split.prop(s,col,text='')
+    box.separator()
+    box.prop(s,'provenance_final',text=tr('Final (optional)','最終統合メッシュ（任意）'))
+    box.prop(s,'provenance_color_unknown',text=tr('Unknown / seam','不明・接合部の色'))
+    box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
+    box.prop(s,'provenance_normal',text=tr('Normal tolerance (deg)','法線の角度許容差（度）'))
+    if s.provenance_final:
+        box.prop(s,'provenance_match',text=tr('Final match distance','最終面の対応距離'))
+        box.prop(s,'provenance_tie',text=tr('Ambiguity distance','由来の曖昧判定距離'))
+    else:
+        box.label(text=tr('Combines objects without welding','修正後2メッシュを結合（溶接なし）'),icon='INFO')
+    row=box.row(); row.scale_y=1.4
+    row.operator('mrs.provenance_generate',text=tr('Generate colored mesh','色分け済み統合メッシュを生成'))
+    if s.provenance_output and s.provenance_output.get('mrs_provenance_output'):
+        box.label(text=s.provenance_output.name,icon='CHECKMARK')
+        box.operator('mrs.provenance_recolor',text=tr('Update colors only','色だけ更新'))
+    box.label(text=tr('Geometric estimate, not edit history','幾何差分による推定・編集履歴ではない'))
+    box.label(text=tr('Save BLEND or export OBJ+MTL / PLY','BLEND保存・OBJ+MTL / PLY出力対応'))
+
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
@@ -2346,6 +2569,8 @@ class MRS_PT_panel(bpy.types.Panel):
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
         if s.cleanup_active: draw_cleanup_workflow(l,c)
+        box=section('provenance','Color classification','色分け')
+        if box is not None: draw_provenance(box,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area to change','変更したい範囲をマスク'))
@@ -2357,7 +2582,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
