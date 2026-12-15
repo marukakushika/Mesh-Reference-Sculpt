@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,6),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -2023,8 +2023,8 @@ class MRS_OT_extraction_region(bpy.types.Operator):
             if c.area: c.area.tag_redraw()
 
 WORKFLOW_STEPS=(
-    ('Choose working mesh','作業メッシュの指定'),
-    ('Region and fill','領域指定・一括塗り'),
+    ('Choose working mesh','メッシュ指定'),
+    ('Region and fill','領域指定'),
     ('Manual edit (optional)','手塗り（任意）'),
     ('Extract surface','面出し'),
 )
@@ -2092,6 +2092,16 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
         return {'FINISHED'}
 
 _NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠い作業メッシュも対応","hole_margin":"大きい＝作業メッシュ辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近の作業メッシュを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
+def mesh_field(layout,s,key,label):
+    col=layout.column(align=True)
+    col.label(text=label)
+    col.prop(s,key,text='')
+    return col
+
+def ui_lines(layout,*lines):
+    col=layout.column(align=True)
+    for line in lines: col.label(text=line)
+
 def numeric_help(layout,s,key):
     if s.show_numeric_help and s.language=='JA' and key in _NUMERIC_HINTS:
         layout.label(text=_NUMERIC_HINTS[key])
@@ -2107,41 +2117,42 @@ def draw_extraction_workflow(layout,c):
     row.label(text=tr('Surface extraction','面の抽出'),icon='MOD_BOOLEAN')
     row.operator('mrs.workflow_nav',text='',icon='X').action='CLOSE'
     box.label(text=f'{step+1} / {len(WORKFLOW_STEPS)}  '+WORKFLOW_STEPS[step][int(ja)])
-    body=box.column(align=True)
+    body=box.column(align=False)
     if step==0:
         ref,raw=extraction_setup_reference(s)
         if ref and raw:
             body.label(text=tr('Reference: ','基準：')+ref.name,icon='CHECKMARK')
             body.label(text=tr('Selected hole ready','選択済みの穴を使用'),icon='CHECKMARK')
         else:
-            body.label(text=tr('First select a rim in Hole Boundaries','先に「穴の境界」で輪郭を選択'),icon='INFO')
+            body.label(text=tr('First select a rim in Hole Boundaries','「穴の境界」で穴を選択'),icon='INFO')
             if not s.show_boundary:
                 body.prop(s,'show_boundary',text=tr('Open Hole Boundaries','穴の境界を開く'),toggle=True)
-        body.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
-        body.label(text=tr('Next automatically enters Sculpt Mode','次へ進むと自動でスカルプトモードへ'))
+        mesh_field(body,s,'projection_target',tr('Working mesh','作業メッシュ'))
+        body.label(text=tr('Next automatically enters Sculpt Mode','次へ：スカルプトに切替'))
     elif step==1:
         body.prop(s,'extraction_margin',text=tr('Region margin','輪郭余白'))
         if s.show_numeric_help and ja: body.label(text='正＝拡大／負＝縮小（実距離）')
         body.prop(s,'show_mask_region',text=tr('Show region','指定領域を表示'))
         row=body.row(); row.scale_y=1.3
-        row.operator('mrs.extraction_region',text=tr('Build region','輪郭から領域指定')).action='BUILD'
+        row.operator('mrs.extraction_region',text=tr('Build region','領域を指定')).action='BUILD'
         row=body.row(); row.scale_y=1.5; row.enabled=extraction_region_ready(s)
-        row.operator('mrs.extraction_region',text=tr('Fill all and release region','全部塗る・領域を自動解除')).action='FILL'
-        body.operator('mrs.extraction_region',text=tr('Clear region only','領域指定だけ解除')).action='CLEAR'
-        body.label(text=tr('No depth/normal filtering','奥行き・法線による面選別なし'))
+        row.operator('mrs.extraction_region',text=tr('Fill all and release region','一括塗り・領域解除')).action='FILL'
+        body.operator('mrs.extraction_region',text=tr('Clear region only','領域だけ解除')).action='CLEAR'
+        body.label(text=tr('No depth/normal filtering','裏面も対象'))
     elif step==2:
-        body.label(text=tr('Native Sculpt Mask: add or erase if needed','必要なら標準マスクブラシで手塗り'))
-        body.label(text=tr('Region released; mask retained','領域解除済み・マスクは保持'))
+        body.label(text=tr('Native Sculpt Mask: add or erase if needed','標準マスクで手塗り'))
+        body.label(text=tr('Region released; mask retained','領域解除済み'))
         if c.object!=s.projection_target or c.mode!='SCULPT':
             body.operator('mrs.extraction_activate',text=tr('Return to Sculpt','スカルプトに戻る'))
-        body.label(text=tr('Skip this step if no changes','手塗り不要なら次へ'))
+        body.label(text=tr('Skip this step if no changes','不要なら次へ'))
     else:
         body.label(text=tr('Extract only current masked area','現在のマスク範囲を抽出'))
         row=body.row(); row.scale_y=1.5
         row.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
         op=row.operator('mrs.extract_mask',text=tr('Extract surface','面出し')); op.masked=True; op.simple=True
-        body.label(text=tr('New object; no automatic extra band','別メッシュ出力・輪郭帯の自動追加なし'))
-        body.label(text=tr('Clean unwanted faces in cleanup','余分な面はゴミ取りで整頓'))
+        body.label(text=tr('New object; no automatic extra band','別メッシュとして出力'))
+        body.label(text=tr('Clean unwanted faces in cleanup','余分な面はゴミ取りへ'))
+    box.separator()
     row=box.row(align=True)
     back=row.row(align=True); back.enabled=step>0
     back.operator('mrs.workflow_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
@@ -2153,14 +2164,14 @@ def draw_extraction_workflow(layout,c):
         elif step==1: nxt.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
         nxt.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
     else: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
-    box.operator('mrs.workflow_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
+    box.operator('mrs.workflow_nav',text=tr('Return to first step','最初に戻る'),icon='LOOP_BACK').action='RESET'
 
 CLEANUP_STEPS=(
     ('Choose meshes','メッシュの指定'),
-    ('Find redundant surfaces','既存表面上のゴミを判定'),
-    ('Adjust keep mask','残すマスクを微調整'),
-    ('Review result','残す面・除去する面の確認'),
-    ('Output cleaned mesh','ゴミ取り結果を出力'),
+    ('Find redundant surfaces','ゴミ判定'),
+    ('Adjust keep mask','マスク調整'),
+    ('Review result','結果確認'),
+    ('Output cleaned mesh','ゴミ取り出力'),
 )
 
 def cleanup_is_ready(s):
@@ -2220,42 +2231,39 @@ def draw_cleanup_workflow(layout,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
     if not s.cleanup_active:
-        layout.operator('mrs.cleanup_open',text=tr('Surface cleanup','ゴミ取り（既存表面上）'))
+        layout.operator('mrs.cleanup_open',text=tr('Surface cleanup','ゴミ取り'))
         return
     step=max(0,min(s.cleanup_step,len(CLEANUP_STEPS)-1))
     box=layout.box()
     row=box.row(align=True)
     row.label(text=tr('Surface cleanup','ゴミ取り'),icon='MOD_BOOLEAN')
     row.operator('mrs.cleanup_nav',text='',icon='X').action='CLOSE'
-    row=box.row(align=True)
-    for i in range(len(CLEANUP_STEPS)):
-        row.label(text=str(i+1) if i==step else '',icon='RADIOBUT_ON' if i==step else 'RADIOBUT_OFF')
     box.label(text=f'{step+1} / {len(CLEANUP_STEPS)}  '+CLEANUP_STEPS[step][int(ja)])
-    body=box.column(align=True)
+    body=box.column(align=False)
     if step==0:
-        body.prop(s,'cleanup_source',text=tr('Reference mesh','基準メッシュ'))
-        body.prop(s,'cleanup_target',text=tr('Working mesh (extracted)','抽出済み作業メッシュ'))
-        body.operator('mrs.cleanup_activate',text=tr('Activate extracted mesh','抽出メッシュを作業対象にする'))
-        body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','抽出済みの別メッシュを使用・Dyntopo OFF'))
+        mesh_field(body,s,'cleanup_source',tr('Reference mesh','基準メッシュ'))
+        mesh_field(body,s,'cleanup_target',tr('Working mesh (extracted)','抽出済み作業メッシュ'))
+        body.operator('mrs.cleanup_activate',text=tr('Activate extracted mesh','作業メッシュを選択'))
+        body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','DyntopoはOFF'))
     elif step==1:
         body.prop(s,'purge_boundary',text=tr('Protect boundary width','境界保護幅'))
         numeric_help(body,s,'purge_boundary')
-        body.prop(s,'cleanup_protect_normals',text=tr('Protect opposite-facing walls','反対向きの面を保護（法線）'))
+        body.prop(s,'cleanup_protect_normals',text=tr('Protect opposite-facing walls','逆向きの面を保護'))
         if not s.cleanup_protect_normals:
-            body.label(text=tr('Check inner walls before output','内壁の誤除去に注意・出力前に確認'),icon='ERROR')
-        body.label(text=tr('No distance cutoff; resets keep mask','距離上限なし・残すマスクを新規生成'))
+            body.label(text=tr('Check inner walls before output','内壁の誤除去に注意'),icon='ERROR')
+        body.label(text=tr('No distance cutoff; resets keep mask','距離制限なし・再計算'))
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.purge_overlap',text=tr('Find redundant surfaces','既存表面上のゴミを判定')).cleanup=True
-        body.label(text=tr('Wait for completion; Esc cancels','処理完了を確認・Escで中断'))
+        body.label(text=tr('Wait for completion; Esc cancels','Esc：中断'))
         if cleanup_is_ready(s): body.label(text=tr('Keep mask available','残すマスクあり'),icon='CHECKMARK')
     elif step==2:
-        body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡大・縮小の段数'))
+        body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡縮の段数'))
         numeric_help(body,s,'base_mask_steps')
         row=body.row(align=True)
-        for action,en,jp in (('GROW','Grow keep mask','残す範囲を拡大'),('SHRINK','Shrink keep mask','残す範囲を縮小')):
+        for action,en,jp in (('GROW','Grow keep mask','拡大'),('SHRINK','Shrink keep mask','縮小')):
             op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.cleanup=True
         op=body.operator('mrs.review_mask',text=tr('Show all','全表示')); op.action='SHOW'; op.cleanup=True
-        body.label(text=tr('Masked = keep; standard Mask brush works','黒いマスク＝残す面・標準ブラシで調整'))
+        body.label(text=tr('Masked = keep; standard Mask brush works','黒＝残す面'))
         op=body.operator('mrs.native_mask_adjust',text=tr('Invert mask','選択反転')); op.action='INVERT'; op.cleanup=True
         row=body.row(); row.enabled=c.object==s.cleanup_target
         row.operator('mrs.clear_mask',text=tr('Clear mask','選択全解除')).use_target=False
@@ -2267,10 +2275,11 @@ def draw_cleanup_workflow(layout,c):
         row=body.row(); row.scale_y=1.5
         op=row.operator('mrs.extract_mask',text=tr('Output cleaned mesh','ゴミ取り結果を出力')); op.masked=True; op.cleanup=True
         op=body.operator('mrs.review_mask',text=tr('Show all','全表示')); op.action='SHOW'; op.cleanup=True
-        body.label(text=tr('New _Clean object; input geometry kept','別の_Cleanメッシュを作成・元形状保持'))
+        body.label(text=tr('New _Clean object; input geometry kept','別メッシュ出力・元形状保持'))
     if step>=2 and not cleanup_is_ready(s):
         body.enabled=False
-        box.label(text=tr('Generate the keep mask first','先にゴミ取りマスクを生成'),icon='ERROR')
+        box.label(text=tr('Generate the keep mask first','先にゴミ判定を実行'),icon='ERROR')
+    box.separator()
     row=box.row(align=True)
     back=row.row(align=True); back.enabled=step>0
     back.operator('mrs.cleanup_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
@@ -2279,7 +2288,7 @@ def draw_cleanup_workflow(layout,c):
         forward.enabled=(bool(s.cleanup_source and s.cleanup_target and s.cleanup_source!=s.cleanup_target) if step==0 else cleanup_is_ready(s))
         forward.operator('mrs.cleanup_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
     else: row.operator('mrs.cleanup_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
-    box.operator('mrs.cleanup_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
+    box.operator('mrs.cleanup_nav',text=tr('Return to first step','最初に戻る'),icon='LOOP_BACK').action='RESET'
 
 # Estimated surface guide: a local height-field fit, not a measured replacement.
 # Actual guide object is hidden/unselectable; a GPU overlay shows it in Solid/Sculpt.
@@ -2605,48 +2614,48 @@ def draw_guide_workflow(box,c):
     def tr(en,jp): return jp if ja else en
     if s.guide_source and s.guide_boundary_data:
         box.label(text=tr('Registered reference: ','登録済み基準: ')+s.guide_source.name,icon='CHECKMARK')
-    else: box.label(text=tr('Pick one displayed rim above','上で表示中の穴の輪郭を選択してください'),icon='INFO')
-    box.label(text=tr('Generate in Object Mode','Object Modeで推定面を生成'))
-    box.prop(s,'guide_rings',text=tr('Reference rings','周辺の参照範囲（段数）'))
+    else: box.label(text=tr('Pick one displayed rim above','上で穴の輪郭を選択してください'),icon='INFO')
+    box.label(text=tr('Generate in Object Mode','Object Modeで生成'))
+    box.prop(s,'guide_rings',text=tr('Reference rings','参照範囲（段数）'))
     numeric_help(box,s,'guide_rings')
     box.prop(s,'guide_resolution',text=tr('Resolution','推定面の細かさ'))
     numeric_help(box,s,'guide_resolution')
     row=box.row(); row.enabled=bool(s.guide_source and s.guide_boundary_data)
     row.operator('mrs.guide_build',text=tr('Generate / update guide','推定面を生成・更新'))
     if guide_owned(s.guide_object):
-        if s.guide_dirty: box.label(text=tr('Settings changed: regenerate','設定変更済み・再生成してください'),icon='ERROR')
+        if s.guide_dirty: box.label(text=tr('Settings changed: regenerate','設定変更：再生成'),icon='ERROR')
         box.prop(s,'guide_visible',text=tr('Show guide','推定面を表示'))
         box.prop(s,'guide_color',text=tr('Color','色'))
         box.prop(s,'guide_alpha',text=tr('Opacity','不透明度'))
         numeric_help(box,s,'guide_alpha')
-        box.prop(s,'guide_xray',text=tr('Show through working mesh','作業メッシュ越しにも表示'))
+        box.prop(s,'guide_xray',text=tr('Show through working mesh','透過表示'))
         box.prop(s,'guide_wire',text=tr('Wireframe','ワイヤー表示'))
         box.operator('mrs.guide_delete',text=tr('Delete guide','推定面を削除'))
     box.separator()
     row=box.row(); row.prop(s,'show_guide_mask',text=tr('Mask and edit working mesh','推定面マスク・手動修正'),icon='TRIA_DOWN' if s.show_guide_mask else 'TRIA_RIGHT',emboss=False)
     if not s.show_guide_mask: return
-    box.prop(s,'guide_target',text=tr('Working mesh','作業メッシュ'))
-    box.operator('mrs.guide_activate',text=tr('Activate working mesh for sculpt','作業メッシュをスカルプト対象にする'))
+    mesh_field(box,s,'guide_target',tr('Working mesh','作業メッシュ'))
+    box.operator('mrs.guide_activate',text=tr('Activate working mesh for sculpt','スカルプトに切替'))
     body=box.column()
     body.enabled=guide_owned(s.guide_object) and not s.guide_dirty
     body.prop(s,'guide_mask_mode',text=tr('Protect','マスクする範囲'))
     body.prop(s,'guide_tolerance',text=tr('Tolerance','許容距離'))
     numeric_help(body,s,'guide_tolerance')
-    body.prop(s,'guide_reach',text=tr('Max search distance','最大探索距離（片側）'))
+    body.prop(s,'guide_reach',text=tr('Max search distance','探索距離（片側）'))
     numeric_help(body,s,'guide_reach')
     body.prop(s,'guide_flip',text=tr('Reverse inside/outside','内外の向きを反転'))
     body.prop(s,'guide_keep_mask',text=tr('Add to existing mask','既存マスクに追加'))
-    body.label(text=tr('Outside guide footprint is unchanged','推定面の投影範囲外は変更しない'))
-    body.operator('mrs.guide_mask',text=tr('Generate distance mask','推定面基準でマスクを生成'))
+    body.label(text=tr('Outside guide footprint is unchanged','投影範囲外は保持'))
+    body.operator('mrs.guide_mask',text=tr('Generate distance mask','マスクを生成'))
     row=box.row(align=True)
     row.enabled=bool(s.guide_target and s.guide_target==c.object and c.mode=='SCULPT')
     for action,en,jp in (('GROW','Grow','拡大'),('SHRINK','Shrink','縮小'),('INVERT','Invert','反転')):
         op=row.operator('mrs.native_mask_adjust',text=tr(en,jp)); op.action=action; op.guide=True
-    box.prop(s,'base_mask_steps',text=tr('Adjustment steps','拡大・縮小の段数'))
+    box.prop(s,'base_mask_steps',text=tr('Adjustment steps','拡縮の段数'))
     numeric_help(box,s,'base_mask_steps')
     row=box.row(); row.enabled=bool(s.guide_target and s.guide_target==c.object and not guide_owned(c.object))
     row.operator('mrs.clear_mask',text=tr('Clear mask','マスク全解除')).use_target=False
-    box.label(text=tr('Use standard Sculpt brushes','標準スカルプトブラシで手動修正'))
+    box.label(text=tr('Use standard Sculpt brushes','標準ブラシで修正'))
 
 
 class MRS_OT_boundary_for_extraction(bpy.types.Operator):
@@ -2677,18 +2686,18 @@ class MRS_OT_boundary_clear_registration(bpy.types.Operator):
 def draw_boundary_tools(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    box.prop(s,'guide_source',text=tr('Reference mesh','基準メッシュ'))
+    mesh_field(box,s,'guide_source',tr('Reference mesh','基準メッシュ'))
     if not s.guide_source and s.projection_source:
-        box.label(text=tr('Defaults to extraction reference','未指定時は面抽出の基準を使用'))
+        box.label(text=tr('Defaults to extraction reference','未指定：抽出の基準'))
     row=box.row(align=True)
-    row.operator('mrs.projection_boundary',text=tr('Detect / show','境界を取得・表示'))
+    row.operator('mrs.projection_boundary',text=tr('Detect / show','境界を表示'))
     row.operator('mrs.projection_clear',text=tr('Hide','非表示'))
     if projection_preview.get('count') is not None:
         box.label(text=tr('Detected loops: ','検出した穴: ')+str(projection_preview['count']))
     row=box.row(); row.enabled=bool(s.guide_source and s.guide_source!=s.projection_target)
-    row.operator('mrs.boundary_for_extraction',text=tr('Use this reference for extraction','面抽出の基準に使う'))
+    row.operator('mrs.boundary_for_extraction',text=tr('Use this reference for extraction','抽出の基準に設定'))
     box.separator()
-    box.operator('mrs.extraction_pick_rim',text=tr('Pick displayed rim','表示中の穴の輪郭を選択'))
+    box.operator('mrs.extraction_pick_rim',text=tr('Pick displayed rim','穴の輪郭を選択'))
     if s.guide_source and s.guide_boundary_data:
         try: box.label(text=s.guide_source.name+' / '+str(len(json.loads(s.guide_boundary_data)['ids']))+tr(' vertices',' 頂点'),icon='CHECKMARK')
         except Exception: box.label(text=tr('Register again','再登録してください'))
@@ -2697,21 +2706,21 @@ def draw_boundary_tools(box,c):
     sub.prop(s,'show_boundary_curve',text=tr('Boundary curves','境界線カーブ'),icon='TRIA_DOWN' if s.show_boundary_curve else 'TRIA_RIGHT',emboss=False)
     if s.show_boundary_curve:
         sub.prop(s,'boundary_curve_scope',text=tr('Scope','対象範囲'))
-        sub.prop(s,'boundary_width',text=tr('Line thickness (radius)','線の太さ（半径）'))
+        sub.prop(s,'boundary_width',text=tr('Line thickness (radius)','太さ（半径）'))
         numeric_help(sub,s,'boundary_width')
         sub.prop(s,'boundary_curve_color',text=tr('Boundary color','境界線の色'))
         sub.operator('mrs.boundary_curve',text=tr('Create / update curves','線カーブを生成・更新'))
         if boundary_curve_owned(s.boundary_curve_object):
             ob=s.boundary_curve_object
-            sub.prop(ob.data,'bevel_depth',text=tr('Current curve radius','生成済みカーブの太さ'))
+            sub.prop(ob.data,'bevel_depth',text=tr('Current curve radius','現在の太さ'))
             if s.show_numeric_help and ja: sub.label(text='大きい＝太い線・即時反映')
-            sub.operator('mrs.boundary_curve_material',text=tr('Apply / repair material','マテリアルを適用・修復'))
+            sub.operator('mrs.boundary_curve_material',text=tr('Apply / repair material','材質を修復'))
             if c.space_data.type=='VIEW_3D' and c.space_data.shading.type=='SOLID' and c.space_data.shading.color_type not in {'MATERIAL','OBJECT'}:
-                sub.operator('mrs.boundary_curve_solid_color',text=tr('Show material colors in Solid','ソリッドでマテリアル色を表示'))
+                sub.operator('mrs.boundary_curve_solid_color',text=tr('Show material colors in Solid','ソリッドの色を切替'))
             row=sub.row(align=True)
             for action,en,jp in (('SHOW','Show','表示'),('HIDE','Hide','非表示'),('DELETE','Delete','削除')):
                 row.operator('mrs.boundary_curve_manage',text=tr(en,jp)).action=action
-        sub.label(text=tr('Exact closed poly curves; no smoothing','実測境界をそのまま閉じたカーブにする'))
+        sub.label(text=tr('Exact closed poly curves; no smoothing','実測輪郭を保持'))
     sub=box.box()
     sub.prop(s,'show_guide',text=tr('Estimated surface guide','推定表面ガイド'),icon='TRIA_DOWN' if s.show_guide else 'TRIA_RIGHT',emboss=False)
     if s.show_guide: draw_guide_workflow(sub,c)
@@ -3087,8 +3096,8 @@ def draw_provenance(box,c):
     if step==0:
         entry('provenance_a','provenance_color_a','A: Reference original','A：基準メッシュ原本')
         entry('provenance_b','provenance_color_b','B: Working mesh original','B：作業メッシュ原本')
-        entry('provenance_ap','provenance_color_ap',"A': Reference edited","A'：基準メッシュ修正中・修正後")
-        entry('provenance_bp','provenance_color_bp',"B': Working mesh edited","B'：作業メッシュ修正中・修正後")
+        entry('provenance_ap','provenance_color_ap',"A': Reference edited","A'：基準メッシュ修正後")
+        entry('provenance_bp','provenance_color_bp',"B': Working mesh edited","B'：作業メッシュ修正後")
         box.label(text=tr('Only one pair is needed to compare','比較だけなら1ペアでOK'))
     elif step==1 or step==2:
         box.prop(s,'compare_pair',text=tr('Pair','比較対象'))
@@ -3120,10 +3129,10 @@ def draw_provenance(box,c):
         if s.compare_display:
             box.label(text=tr('Displaying: ','表示中：')+s.compare_display.name)
             box.operator('mrs.compare_display',text=tr('Hide comparison colors','比較色を非表示')).action='HIDE'
-        box.label(text=tr('Edit working mesh; recalculate after edits','作業メッシュを修正後、差分を再計算'))
-        box.label(text=tr('Solid vertex colors; original material unchanged','Solid頂点色表示・材質は変更なし'))
+        box.label(text=tr('Edit working mesh; recalculate after edits','修正後に再計算'))
+        box.label(text=tr('Solid vertex colors; original material unchanged','頂点色表示・材質保持'))
     else:
-        box.prop(s,'provenance_final',text=tr('Final (optional)','最終統合メッシュ（任意）'))
+        mesh_field(box,s,'provenance_final',tr('Final (optional)','最終統合メッシュ（任意）'))
         box.prop(s,'provenance_color_unknown',text=tr('Unknown / seam','不明・接合部の色'))
         box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
         numeric_help(box,s,'provenance_tolerance')
@@ -3136,10 +3145,10 @@ def draw_provenance(box,c):
             numeric_help(box,s,'provenance_match')
             box.prop(s,'provenance_tie',text=tr('Ambiguity distance','由来の曖昧判定距離'))
             numeric_help(box,s,'provenance_tie')
-        else: box.label(text=tr('Combines objects without welding','修正後2メッシュを結合（溶接なし）'),icon='INFO')
-        box.label(text=tr('Output requires all four meshes','統合出力には4メッシュが必要'))
+        else: box.label(text=tr('Combines objects without welding','2メッシュ結合・溶接なし'),icon='INFO')
+        box.label(text=tr('Output requires all four meshes','出力には4メッシュ必要'))
         row=box.row(); row.scale_y=1.4
-        row.operator('mrs.provenance_generate',text=tr('Generate colored mesh','色分け済み統合メッシュを生成'))
+        row.operator('mrs.provenance_generate',text=tr('Generate colored mesh','色分けメッシュを生成'))
         if s.provenance_output and s.provenance_output.get('mrs_provenance_output'):
             box.label(text=s.provenance_output.name,icon='CHECKMARK')
             box.operator('mrs.provenance_recolor',text=tr('Update colors only','色だけ更新'))
@@ -3150,7 +3159,7 @@ def draw_provenance(box,c):
     row=box.row(align=True)
     if step>0: row.operator('mrs.provenance_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').step=step-1
     if step<3: row.operator('mrs.provenance_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').step=step+1
-    box.label(text=tr('Geometric estimate, not edit history','幾何差分による推定・編集履歴ではない'))
+    ui_lines(box,tr('Geometric estimate','形状差分による推定'),tr('Not edit history','編集履歴ではない'))
 
 # Local surface clone: fixed tangent charts for each stroke, source snapshot
 # frozen at Ctrl-click. No sculpt brush registration or global keymap.
@@ -3433,23 +3442,23 @@ class MRS_OT_clone_surface(bpy.types.Operator):
 def draw_clone_tools(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    box.prop(s,'clone_source',text=tr('Source (optional)','コピー元（任意）'))
-    box.label(text=tr('Blank: copy from active mesh','空欄なら作業メッシュ自身からコピー'))
+    mesh_field(box,s,'clone_source',tr('Source (optional)','コピー元（任意）'))
+    box.label(text=tr('Blank: copy from active mesh','空欄：自身からコピー'))
     box.prop(s,'clone_radius',text=tr('Radius','ブラシ半径'))
     if s.show_numeric_help and ja: box.label(text='大きい＝広い範囲（実距離）')
     box.prop(s,'clone_strength',text=tr('Strength','転写の強さ'))
     if s.show_numeric_help and ja: box.label(text='大きい＝コピー元の凹凸に近づく')
     box.prop(s,'clone_falloff',text=tr('Edge fade','境界のぼかし'))
     if s.show_numeric_help and ja: box.label(text='大きい＝広くなじませる')
-    box.prop(s,'clone_depth',text=tr('Search depth (one side)','最大探索距離（片側）'))
+    box.prop(s,'clone_depth',text=tr('Search depth (one side)','探索距離（片側）'))
     if s.show_numeric_help and ja: box.label(text='大きい＝深い凹凸も転写・裏面注意')
     box.prop(s,'clone_protect_mask',text=tr('Protect masked vertices','既存マスクを保護'))
     row=box.row(); row.scale_y=1.4
-    row.operator('mrs.clone_surface',text=tr('Start clone stamp','形状コピースタンプを開始'))
-    box.label(text=tr('Ctrl click: source / LMB drag: clone','Ctrlクリック：コピー元／左ドラッグ：転写'))
+    row.operator('mrs.clone_surface',text=tr('Start clone stamp','スタンプ開始'))
+    ui_lines(box,tr('Ctrl+click: source','Ctrl＋クリック：コピー元'),tr('Left drag: clone','左ドラッグ：転写'))
     box.label(text=tr('Enter: finish / Esc: cancel','Enter：確定／Esc：全取消'))
-    box.label(text=tr('Ctrl+Z: stroke undo / [ ]: radius','Ctrl+Z：1筆戻る／[ ]：半径'))
-    box.label(text=tr('Local relief only; does not create faces','局所凹凸の転写・新規面は作らない'),icon='INFO')
+    ui_lines(box,tr('Ctrl+Z: undo stroke','Ctrl＋Z：1筆戻る'),tr('[ ]: radius','[ ]：半径'))
+    box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
     bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
@@ -3469,32 +3478,38 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None: draw_boundary_tools(box,c)
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
-            box.label(text=tr('Join two open boundaries','2つのメッシュの境界線を接合'))
+            bridge_panel=box
+            box=bridge_panel.box()
+            box.label(text=tr('Join boundaries','境界の接合'),icon='MOD_BOOLEAN')
             for side,ob,raw in (('A',s.bridge_a,s.bridge_a_data),('B',s.bridge_b,s.bridge_b_data)):
                 label=tr('Reference mesh','基準メッシュ') if side=='A' else tr('Working mesh','作業メッシュ')
-                row=box.row(); row.operator('mrs.bridge_capture',text=tr('Register '+label+' boundary',label+'の境界を登録')).side=side
+                col=box.column(align=True)
+                col.label(text=label)
+                col.operator('mrs.bridge_capture',text=tr('Register boundary','境界を登録')).side=side
                 if ob and raw:
                     try: box.label(text=f'{ob.name}: {len(json.loads(raw)["ids"])} vertices')
                     except Exception: box.label(text=tr('Register again','再登録してください'))
-            box.label(text=tr('Select edges in Edit Mode, preview in Object Mode','編集モードで辺を選択・Object Modeでプレビュー'))
-            box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','新規接合面の平滑化回数'))
+            ui_lines(box,tr('Edit Mode: select edges','編集モード：境界を選択'),tr('Object Mode: preview','Object Mode：プレビュー'))
+            box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','平滑化回数'))
             numeric_help(box,s,'bridge_smooth')
-            box.operator('mrs.bridge_seam',text=tr('Preview and join (Enter)','接合プレビュー・Enterで確定'))
+            row=box.row(); row.scale_y=1.3
+            row.operator('mrs.bridge_seam',text=tr('Preview and join (Enter)','接合プレビュー'))
+            box.label(text=tr('Enter: confirm','Enter：確定'))
             box.operator('mrs.bridge_clear',text=tr('Clear registered boundaries','境界登録を解除'))
-            box.separator()
-            box.label(text=tr('Legacy point patch','従来の点打ちパッチ'))
+            box=bridge_panel.box()
+            box.label(text=tr('Point patch','点打ちパッチ'),icon='MESH_DATA')
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             numeric_help(box,s,'bridge_spacing')
-            box.operator('mrs.bridge',text=tr('Start picking points','点の選択を開始'))
-            box.label(text=tr('3+ points in boundary order; Enter','外周順に3点以上・Enterで面を作成'))
+            box.operator('mrs.bridge',text=tr('Start picking points','点を打つ'))
+            ui_lines(box,tr('Pick 3+ points in order','外周順に3点以上'),tr('Enter: create surface','Enter：面を作成'))
         box=section('clone','Surface clone stamp','形状コピースタンプ')
         if box is not None: draw_clone_tools(box,c)
         row=l.row(); row.scale_y=1.5
-        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
+        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
         if s.workflow_active:
             draw_extraction_workflow(l,c)
         row=l.row(); row.scale_y=1.5
-        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
+        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取り' if s.cleanup_active else 'ゴミ取り'),icon='MOD_BOOLEAN')
         if s.cleanup_active:
             draw_cleanup_workflow(l,c)
         box=section('provenance','Color classification','色分け')
@@ -3503,12 +3518,12 @@ class MRS_PT_panel(bpy.types.Panel):
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
             box.label(text=tr('Mask the area to change','変更したい範囲をマスク'))
-            box.label(text=tr('Click a correctly oriented reference face','正しい向きの面をクリック（マスク外も可）'))
+            box.label(text=tr('Click a correctly oriented reference face','基準となる面をクリック'))
             box.prop(s,'orient_scope',text=tr('Scope','対象範囲'))
             if c.space_data.type=='VIEW_3D':
                 box.prop(c.space_data.overlay,'show_face_orientation',text=tr('Show face orientation','表裏の色表示'))
-            box.operator('mrs.orient_mask',text=tr('Match clicked face','クリックした面の向きにそろえる'))
-            box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
+            box.operator('mrs.orient_mask',text=tr('Match clicked face','面の向きをそろえる'))
+            box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・内壁に注意'),icon='INFO')
 
 
 classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
