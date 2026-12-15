@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -88,7 +88,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     extract_overlap_steps: IntProperty(default=3,min=0,max=100,description="マスク境界の両側に追加する隣接頂点段数。増やすと接合用重なり増。0で追加なし。穴境界限定モードの抽出時は追加しない。輪郭確認・抽出を再実行")
     hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="基準メッシュの穴境界点から近い作業メッシュの三角面を探す最大距離。増やすとズレた面にも対応するが別の面を拾いやすい。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
     hole_depth: FloatProperty(default=2,min=0,precision=4,description="基準メッシュ境界点と作業メッシュの対応面の距離上限。増やすと遠い対応を許容。境界対応距離と両方有効なら小さい方が実質上限。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
-    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="基準メッシュ開口境界からの保護距離。大きいほど境界付近の作業メッシュを残す。0でも境界そのものは保護。ゴミ判定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="穴の内部は常に保護。値を大きくすると輪郭の外側にも保護幅を広げる。ゴミ判定を再実行。単位：ワールド座標単位（mm固定ではない）")
     cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description="ONは強く逆向きの法線を持つ作業メッシュを保護。OFFは向きに関係なく判定します。内壁の誤除去に注意",default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
     hole_limit_margin: BoolProperty(default=True,description="境界に沿う余白を有効にします")
     hole_limit_depth: BoolProperty(default=True,description="境界対応の奥行き制限を有効にします")
@@ -1006,7 +1006,23 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                 if not mask: raise ValueError('Create a mask first')
                 values=np.empty(len(mesh.vertices),dtype=np.float32)
                 mask.data.foreach_get('value',values)
-            ids=np.flatnonzero(values>=.5)
+            hole_kept=0
+            if self.cleanup:
+                yield 2,'穴の内部を保護中'
+                ring=cleanup_protection_ring(s,ref,ob)
+                protected_hole,coords=extraction_footprint(ring,ob,float(s.purge_boundary),conservative=True)
+                del coords
+                # Also protect vertices of faces touching the hole footprint.
+                # Only vertices outside this fixed band enter nearest-face testing.
+                inside,corners,starts=extraction_faces_inside(mesh,protected_hole)
+                if inside.any():
+                    counts=np.diff(np.append(starts,len(corners)))
+                    protected_hole[corners[np.repeat(inside,counts)]]=True
+                hole_kept=int(protected_hole.sum())
+                if not hole_kept: raise ValueError('穴の保護範囲と作業メッシュが重なりません。輪郭と位置を確認してください')
+                ids=np.flatnonzero((values>=.5)&~protected_hole)
+            else:
+                ids=np.flatnonzero(values>=.5)
             yield 5,'Building reference BVH'
             rm=ref.data; rm.calc_loop_triangles()
             verts=[ref.matrix_world@v.co for v in rm.vertices]
@@ -1063,7 +1079,7 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
             mesh.update(); ob.update_tag()
             if self.cleanup:
                 s.cleanup_ready=True; s.cleanup_ready_target=ob; s.cleanup_ready_source=ref
-            self.report({'INFO'},f'Excluded {removed} masked vertices; opposite normals kept: {opposite}')
+            self.report({'INFO'},f'穴の保護: {hole_kept} 頂点 / ゴミ判定: {removed} / 逆向き保護: {opposite}')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -1235,9 +1251,23 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             c.collection.objects.link(newob); newob.matrix_world=ob.matrix_world.copy()
             if not self.cleanup:
                 s.cleanup_source=s.projection_source; s.cleanup_target=newob; s.cleanup_ready=False
+                # Persist the actual extraction rim on the new object, not just
+                # the global currently selected hole (which can change later).
+                if s.extraction_rim_ref==s.projection_source and s.extraction_rim_data:
+                    newob['mrs_cleanup_rim']=s.extraction_rim_data
+                    newob['mrs_cleanup_reference']=s.projection_source
                 s.guide_target=newob
             else:
                 s.guide_target=newob
+                raw=ob.get('mrs_cleanup_rim')
+                if raw and ob.get('mrs_cleanup_reference')==s.cleanup_source:
+                    newob['mrs_cleanup_rim']=raw
+                    newob['mrs_cleanup_reference']=s.cleanup_source
+                else:
+                    raw=cleanup_protection_raw(s,s.cleanup_source,ob)
+                    if raw:
+                        newob['mrs_cleanup_rim']=raw
+                        newob['mrs_cleanup_reference']=s.cleanup_source
                 # Restore full visibility of the input after successful output.
                 clip_attribute(ob.data,'.hide_vert','POINT',np.zeros(len(ob.data.vertices),dtype=bool))
                 clip_attribute(ob.data,'.hide_poly','FACE',np.zeros(len(ob.data.polygons),dtype=bool))
@@ -1917,6 +1947,12 @@ def extraction_rim(s):
     elif s.guide_source==ref and s.guide_boundary_data:
         raw=s.guide_boundary_data
     else: raise ValueError('穴の輪郭を選択するか、共通の穴の境界で個別登録してください')
+    return ref,raw,extraction_checked_ring(ref,raw)
+
+def extraction_checked_ring(ref,raw):
+    # Validate the real open edges without requiring a particular face winding.
+    if not ref or ref.type!='MESH' or ref.mode!='OBJECT' or ref.data.shape_keys or any(m.show_viewport for m in ref.modifiers):
+        raise ValueError('基準メッシュはObject Mode・未適用モディファイアなしで使用してください')
     d=json.loads(raw); mesh=ref.data; ids=d['ids']
     if not d['closed'] or len(ids)<3 or d['counts']!=[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]:
         raise ValueError('境界を再登録してください')
@@ -1931,7 +1967,7 @@ def extraction_rim(s):
     ids_set=set(ids)
     found={tuple(sorted(map(int,e))) for e in ev.reshape(-1,2)[counts==1] if int(e[0]) in ids_set and int(e[1]) in ids_set}
     if not pairs.issubset(found): raise ValueError('開口境界が変更されました。再登録してください')
-    return ref,raw,np.asarray([tuple(ref.matrix_world@mesh.vertices[i].co) for i in ids],dtype=np.float64)
+    return np.asarray([tuple(ref.matrix_world@mesh.vertices[i].co) for i in ids],dtype=np.float64)
 
 def extraction_signature(s):
     ref=s.projection_source; ob=s.projection_target
@@ -1944,13 +1980,13 @@ def extraction_region_ready(s):
     ob=s.projection_target
     return bool(ob and s.extraction_region_target==ob and s.extraction_region_source==s.projection_source and s.extraction_region_signature and s.extraction_region_signature==extraction_signature(s) and ob.data.attributes.get('mrs_clip_allowed'))
 
-def extraction_footprint(ring,ob,margin):
+def extraction_footprint(ring,ob,margin,conservative=False):
     origin=ring.mean(0)
     _,singular,axes=np.linalg.svd(ring-origin,full_matrices=False)
     if len(axes)<3 or singular[1]<max(1e-12,singular[0]*1e-9): raise ValueError('輪郭の面積が小さすぎます')
     poly=((ring-origin)@axes.T)[:,:2]
     lo=poly.min(0)-abs(margin); hi=poly.max(0)+abs(margin)
-    step=max(float(np.max(hi-lo))/1024,1e-9)
+    step=max(float(np.max(hi-lo))/(1500 if conservative else 1024),1e-9)
     w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+2)
     grid=np.zeros((h,w),dtype=bool)
     pp=(poly-lo)/step
@@ -1962,14 +1998,22 @@ def extraction_footprint(ring,ob,margin):
         cuts=np.sort(a[:,0]+(yy-a[:,1])*(b[:,0]-a[:,0])/(b[:,1]-a[:,1]))
         for left,right in zip(cuts[::2],cuts[1::2]):
             grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
-    if margin:
-        radius=min(1024,int(np.ceil(abs(margin)/step)))
+    if conservative:
+        # Mark every narrow rim segment as well as the polygon interior.
+        # Half-cell sampling plus one-cell dilation is deliberately conservative:
+        # a tiny strip or a boundary point must not become a deletion candidate.
+        for a,b in zip(pp,nxt):
+            n=max(1,int(np.ceil(np.max(np.abs(b-a))*2)))
+            xy=np.floor(a+(b-a)*np.linspace(0.,1.,n+1)[:,None]).astype(np.int32)
+            grid[np.clip(xy[:,1],0,h-1),np.clip(xy[:,0],0,w-1)]=True
+    if margin or conservative:
+        radius=min(1502 if conservative else 1024,int(np.ceil(abs(margin)/step))+(1 if conservative else 0))
         for axis in (0,1):
             g=grid if axis==0 else grid.T
             pad=np.pad(g,((radius,radius),(0,0)),constant_values=False)
             cs=np.vstack([np.zeros((1,pad.shape[1]),dtype=np.int32),np.cumsum(pad,axis=0,dtype=np.int32)])
             count=cs[2*radius+1:]-cs[:-(2*radius+1)]
-            g=count>0 if margin>0 else count==2*radius+1
+            g=count>0 if margin>0 or conservative else count==2*radius+1
             grid=g if axis==0 else g.T
     mesh=ob.data
     coords=np.empty(len(mesh.vertices)*3,dtype=np.float32); mesh.vertices.foreach_get('co',coords)
@@ -2203,7 +2247,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                 bpy.ops.object.mode_set(mode='SCULPT')
             if c.area: c.area.tag_redraw()
 
-_NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠い作業メッシュも対応","hole_margin":"大きい＝作業メッシュ辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近の作業メッシュを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
+_NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠い作業メッシュも対応","hole_margin":"大きい＝作業メッシュ辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝穴の外側の保護幅を拡大","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
 def mesh_field(layout,s,key,label):
     col=layout.column(align=True)
     col.label(text=label)
@@ -2248,6 +2292,23 @@ CLEANUP_STEPS=(
     ('Review result','結果確認'),
     ('Output cleaned mesh','ゴミ取り出力'),
 )
+
+def cleanup_protection_raw(s,ref,ob):
+    if ob:
+        raw=ob.get('mrs_cleanup_rim')
+        if raw:
+            if ob.get('mrs_cleanup_reference')!=ref:
+                raise ValueError('抽出時の基準メッシュを指定してください')
+            return raw
+    # Compatibility for previously extracted objects: explicit current rim.
+    if s.extraction_rim_ref==ref and s.extraction_rim_data: return s.extraction_rim_data
+    if s.guide_source==ref and s.guide_boundary_data: return s.guide_boundary_data
+    return ''
+
+def cleanup_protection_ring(s,ref,ob):
+    raw=cleanup_protection_raw(s,ref,ob)
+    if not raw: raise ValueError('「穴の境界」で抽出対象の穴を選択してください')
+    return extraction_checked_ring(ref,raw)
 
 def cleanup_is_ready(s):
     return bool(s.cleanup_ready and s.cleanup_target and s.cleanup_source and
@@ -2312,9 +2373,10 @@ def draw_cleanup_workflow(box,c):
         body.prop(s,'cleanup_protect_normals',text=tr('Protect opposite-facing walls','逆向きの面を保護'))
         if not s.cleanup_protect_normals:
             body.label(text=tr('Check inner walls before output','内壁の誤除去に注意'),icon='ERROR')
-        body.label(text=tr('No distance cutoff; resets keep mask','距離制限なし・再計算'))
+        body.label(text=tr('Hole interior always protected','穴の内部は無条件で保護'))
+        body.label(text=tr('Test only outside the hole','穴の外側だけゴミ判定'))
         row=body.row(); row.scale_y=1.4
-        row.operator('mrs.purge_overlap',text=tr('Find redundant surfaces','既存表面上のゴミを判定')).cleanup=True
+        row.operator('mrs.purge_overlap',text=tr('Find debris outside hole','穴の外側をゴミ判定')).cleanup=True
         body.label(text=tr('Wait for completion; Esc cancels','Esc：中断'))
         if cleanup_is_ready(s): body.label(text=tr('Keep mask available','残すマスクあり'),icon='CHECKMARK')
     elif step==2:
@@ -3523,7 +3585,7 @@ def draw_clone_tools(box,c):
     box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
-    bl_label='Mesh Reference Sculpt v0.34.1'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
+    bl_label='Mesh Reference Sculpt v0.34.2'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
