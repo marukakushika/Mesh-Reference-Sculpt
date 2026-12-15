@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1988,7 +1988,10 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                 batch=None
                 if len(tri):
                     used,indices=np.unique(tri.reshape(-1),return_inverse=True)
-                    batch=batch_for_shader(shader,'TRIS',{'pos':coords[used]},indices=indices.reshape(-1,3))
+                    # NumPy returns platform-sized indices (usually int64).
+                    # Blender GPUIndexBuf requires contiguous 4-byte integers.
+                    indices=np.ascontiguousarray(indices.reshape(-1,3),dtype=np.int32)
+                    batch=batch_for_shader(shader,'TRIS',{'pos':np.ascontiguousarray(coords[used],dtype=np.float32)},indices=indices)
                 # Remove an old transient region only after new one is computed.
                 extraction_clear_region(s,ob)
                 s.extraction_filled_target=None
