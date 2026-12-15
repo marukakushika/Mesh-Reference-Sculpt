@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -56,7 +56,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     boundary_curve_color: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,get=lambda self:boundary_curve_color_get(self),set=lambda self,value:boundary_curve_color_set(self,value),description='境界線カーブのオブジェクト色・マテリアルのベースカラー・ビューポート色を同時に更新する')
     boundary_curve_object: PointerProperty(type=bpy.types.Object,description="直前に生成した境界カーブ")
     boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL',description="全ての閉じた穴、または登録した1穴をカーブにします")
-    cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ取りワークフローの表示状態")
+    cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'},update=lambda self,context:cleanup_panel_changed(self,context),description="ゴミ取りパネルの開閉")
     cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'},description="現在のゴミ取り工程")
     cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="重複を判定する基準メッシュ。形状は変更しません")
     cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ゴミ取りを行う抽出済み作業メッシュ。別オブジェクトを出力します")
@@ -2132,19 +2132,12 @@ def cleanup_is_ready(s):
     return bool(s.cleanup_ready and s.cleanup_target and s.cleanup_source and
                 s.cleanup_ready_target==s.cleanup_target and s.cleanup_ready_source==s.cleanup_source)
 
-class MRS_OT_cleanup_open(bpy.types.Operator):
-    bl_idname='mrs.cleanup_open'
-    bl_description="抽出後のゴミ取り専用パネルを開きます。面の抽出とは別に使用できます。"
-    bl_label='Surface cleanup workflow / ゴミ取り'
-    bl_options={'INTERNAL'}
-    def execute(self,c):
-        s=c.scene.mrs
-        if not s.cleanup_active: s.cleanup_step=0
-        if not s.cleanup_source: s.cleanup_source=s.projection_source
-        s.cleanup_active=True
-        if c.area: c.area.tag_redraw()
-        if c.area and c.area.type=='VIEW_3D': c.space_data.show_region_ui=True
-        return {'FINISHED'}
+def cleanup_panel_changed(s,c):
+    # Opening or closing the panel must not reset the current step.
+    if s.cleanup_active and not s.cleanup_source and s.projection_source:
+        s.cleanup_source=s.projection_source
+    if c and c.area: c.area.tag_redraw()
+
 
 class MRS_OT_cleanup_nav(bpy.types.Operator):
     bl_idname='mrs.cleanup_nav'
@@ -2181,17 +2174,10 @@ class MRS_OT_cleanup_activate(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
-def draw_cleanup_workflow(layout,c):
+def draw_cleanup_workflow(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    if not s.cleanup_active:
-        layout.operator('mrs.cleanup_open',text=tr('Surface cleanup','ゴミ取り'))
-        return
     step=max(0,min(s.cleanup_step,len(CLEANUP_STEPS)-1))
-    box=layout.box()
-    row=box.row(align=True)
-    row.label(text=tr('Surface cleanup','ゴミ取り'),icon='MOD_BOOLEAN')
-    row.operator('mrs.cleanup_nav',text='',icon='X').action='CLOSE'
     box.label(text=f'{step+1} / {len(CLEANUP_STEPS)}  '+CLEANUP_STEPS[step][int(ja)])
     body=box.column(align=False)
     if step==0:
@@ -2241,7 +2227,6 @@ def draw_cleanup_workflow(layout,c):
         forward=row.row(align=True)
         forward.enabled=(bool(s.cleanup_source and s.cleanup_target and s.cleanup_source!=s.cleanup_target) if step==0 else cleanup_is_ready(s))
         forward.operator('mrs.cleanup_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
-    else: row.operator('mrs.cleanup_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
     box.operator('mrs.cleanup_nav',text=tr('Return to first step','最初に戻る'),icon='LOOP_BACK').action='RESET'
 
 # Estimated surface guide: a local height-field fit, not a measured replacement.
@@ -3422,23 +3407,19 @@ class MRS_PT_panel(bpy.types.Panel):
         l.prop(s,'show_numeric_help',text='数値の説明を表示' if s.language=='JA' else 'Show numeric help')
         ja=s.language=='JA'
         def tr(en,jp): return jp if ja else en
-        def section(key,en,jp):
+        def section(key,en,jp,prop=None):
             box=l.box()
             row=box.row()
-            opened=getattr(s,'show_'+key)
-            row.prop(s,'show_'+key,text=tr(en,jp),icon='TRIA_DOWN' if opened else 'TRIA_RIGHT',emboss=False)
+            prop=prop or 'show_'+key
+            opened=getattr(s,prop)
+            row.prop(s,prop,text=tr(en,jp),icon='TRIA_DOWN' if opened else 'TRIA_RIGHT',emboss=False)
             return box.column() if opened else None
         box=section('boundary','Hole boundaries','穴の境界')
         if box is not None: draw_boundary_tools(box,c)
-        box=l.box()
-        row=box.row()
-        row.prop(s,'workflow_active',text=tr('Surface extraction','面を抽出'),icon='TRIA_DOWN' if s.workflow_active else 'TRIA_RIGHT',emboss=False)
-        if s.workflow_active:
-            draw_extraction_workflow(box.column(),c)
-        row=l.row(); row.scale_y=1.5
-        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取り' if s.cleanup_active else 'ゴミ取り'),icon='MOD_BOOLEAN')
-        if s.cleanup_active:
-            draw_cleanup_workflow(l,c)
+        box=section('extract','Surface extraction','面を抽出',prop='workflow_active')
+        if box is not None: draw_extraction_workflow(box,c)
+        box=section('cleanup','Surface cleanup','ゴミ取り',prop='cleanup_active')
+        if box is not None: draw_cleanup_workflow(box,c)
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
             bridge_panel=box
@@ -3481,7 +3462,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
