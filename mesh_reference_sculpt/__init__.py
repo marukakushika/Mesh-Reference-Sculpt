@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -54,6 +54,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_boundary: BoolProperty(default=False,description="共通の境界検出・カーブ・推定面を展開します")
     show_boundary_curve: BoolProperty(default=False,description="境界線を別カーブとして生成する設定を展開します")
     show_guide_mask: BoolProperty(default=False,description="推定面を基準とした距離マスクの設定を展開します")
+    boundary_curve_color: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,get=lambda self:boundary_curve_color_get(self),set=lambda self,value:boundary_curve_color_set(self,value),description='境界線カーブのオブジェクト色・マテリアルのベースカラー・ビューポート色を同時に更新する')
     boundary_curve_object: PointerProperty(type=bpy.types.Object,description="直前に生成した境界カーブ")
     boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL',description="全ての閉じた穴、または登録した1穴をカーブにします")
     cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ取りワークフローの表示状態")
@@ -121,6 +122,7 @@ class MRSSettings(bpy.types.PropertyGroup):
 projection_preview={}
 def boundary_source_changed(s,c):
     s.guide_boundary_data=''
+    s.extraction_rim_ref=None; s.extraction_rim_data=''; s.extraction_filled_target=None
     s.guide_dirty=True
     clear_projection_preview()
     if c and c.area: c.area.tag_redraw()
@@ -454,10 +456,89 @@ def mask_draw():
 def boundary_curve_owned(ob):
     return bool(ob and ob.type=='CURVE' and ob.get('mrs_common_boundary_curve')==1)
 
+def boundary_curve_color_get(s):
+    ob=s.boundary_curve_object
+    if boundary_curve_owned(ob): return tuple(ob.color[:3])
+    return tuple(s.get('mrs_boundary_color',(1.,.35,.05)))
+
+def boundary_curve_material(ob,rgb):
+    if not boundary_curve_owned(ob): raise ValueError('専用の境界線カーブを指定してください')
+    rgba=tuple(float(v) for v in rgb[:3])+(1.,)
+    if ob.data.users>1: ob.data=ob.data.copy()
+    data=ob.data
+    index=next((i for i,m in enumerate(data.materials) if m and m.get('mrs_boundary_material')==1),None)
+    mat=data.materials[index] if index is not None else None
+    if not mat or mat.users>1:
+        mat=bpy.data.materials.new('MRS Boundary Line')
+        mat['mrs_boundary_material']=1
+        if index is None:
+            data.materials.append(mat); index=len(data.materials)-1
+        else: data.materials[index]=mat
+    ob.color=rgba
+    mat.diffuse_color=rgba
+    mat.use_nodes=True
+    nodes=mat.node_tree.nodes; links=mat.node_tree.links
+    bsdf=next((n for n in nodes if n.type=='BSDF_PRINCIPLED'),None)
+    if bsdf is None: bsdf=nodes.new('ShaderNodeBsdfPrincipled')
+    output=next((n for n in nodes if n.type=='OUTPUT_MATERIAL' and n.is_active_output),None)
+    if output is None: output=nodes.new('ShaderNodeOutputMaterial')
+    for name in ('Base Color','Emission Color','Emission Strength'):
+        socket=bsdf.inputs.get(name)
+        if socket:
+            for link in list(socket.links): links.remove(link)
+    bsdf.inputs['Base Color'].default_value=rgba
+    bsdf.inputs['Roughness'].default_value=.65
+    if bsdf.inputs.get('Emission Color'): bsdf.inputs['Emission Color'].default_value=rgba
+    if bsdf.inputs.get('Emission Strength'): bsdf.inputs['Emission Strength'].default_value=.35
+    if not any(link.from_node==bsdf for link in output.inputs['Surface'].links):
+        for link in list(output.inputs['Surface'].links): links.remove(link)
+        links.new(bsdf.outputs['BSDF'],output.inputs['Surface'])
+    for spline in data.splines: spline.material_index=index
+    data.update_tag(); ob.update_tag()
+    return mat
+
+def boundary_curve_color_set(s,value):
+    rgb=tuple(float(v) for v in value)
+    s['mrs_boundary_color']=list(rgb)
+    ob=s.boundary_curve_object
+    if boundary_curve_owned(ob): boundary_curve_material(ob,rgb)
+
 def boundary_curve_remove(ob):
     if not boundary_curve_owned(ob): return
-    data=ob.data; bpy.data.objects.remove(ob,do_unlink=True)
+    data=ob.data
+    mats={m for m in data.materials if m and m.get('mrs_boundary_material')==1}
+    bpy.data.objects.remove(ob,do_unlink=True)
     if not data.users: bpy.data.curves.remove(data)
+    for mat in mats:
+        if not mat.users: bpy.data.materials.remove(mat)
+
+class MRS_OT_boundary_curve_material(bpy.types.Operator):
+    bl_idname='mrs.boundary_curve_material'
+    bl_label='Apply boundary material / マテリアルを適用・修復'
+    bl_description='既存カーブの色を専用マテリアルのベースカラーとビューポート色に反映する。再生成不要'
+    bl_options={'REGISTER','UNDO'}
+    def execute(self,c):
+        s=c.scene.mrs; ob=s.boundary_curve_object
+        if not boundary_curve_owned(ob):
+            self.report({'ERROR'},'先に境界線カーブを生成してください'); return {'CANCELLED'}
+        try:
+            boundary_curve_color_set(s,tuple(ob.color[:3]))
+            if c.area: c.area.tag_redraw()
+            self.report({'INFO'},'境界線マテリアルを適用しました')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
+class MRS_OT_boundary_curve_solid_color(bpy.types.Operator):
+    bl_idname='mrs.boundary_curve_solid_color'
+    bl_label='Show material colors / ソリッドでマテリアル色を表示'
+    bl_description='この3Dビューのソリッド表示のカラータイプをマテリアルに変更する。他のオブジェクトの表示色にも影響する'
+    bl_options={'INTERNAL'}
+    def execute(self,c):
+        if not c.area or c.area.type!='VIEW_3D': return {'CANCELLED'}
+        c.space_data.shading.color_type='MATERIAL'
+        c.area.tag_redraw()
+        return {'FINISHED'}
 
 class MRS_OT_boundary_curve(bpy.types.Operator):
     bl_idname='mrs.boundary_curve'
@@ -472,8 +553,8 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
         try:
             if not s.guide_source: s.guide_source=ref
             if s.boundary_curve_scope=='ONE':
-                _,closed,pts=bridge_read(ref,s.guide_boundary_data)
-                if not closed: raise ValueError('閉じた穴を登録してください')
+                _,closed,pts=boundary_read_selected(ref,s.guide_boundary_data,require_winding=False)
+                if not closed: raise ValueError('閉じた穴を選択してください')
                 paths=[pts]
             else:
                 paths=[[ref.matrix_world@ref.data.vertices[i].co for i in loop] for loop in boundary_loops(ref.data)]
@@ -485,14 +566,20 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
                 for p,co in zip(spline.points,path): p.co=(*tuple(co),1)
                 spline.use_cyclic_u=True
             ob=bpy.data.objects.new('MRS Boundary Curves',curve); c.collection.objects.link(ob)
-            ob.show_in_front=True; ob.color=(1,.35,.05,1); ob.hide_render=True
+            ob.show_in_front=True; ob.hide_render=True
             ob['mrs_boundary_display']=True; ob['mrs_common_boundary_curve']=1
+            rgb=boundary_curve_color_get(s)
+            boundary_curve_material(ob,rgb)
+            s['mrs_boundary_color']=list(rgb)
             old=s.boundary_curve_object; s.boundary_curve_object=ob
             boundary_curve_remove(old)
             self.report({'INFO'},f'境界線カーブ: {len(paths)} 本')
             return {'FINISHED'}
         except Exception as ex:
-            if ob and s.boundary_curve_object!=ob: bpy.data.objects.remove(ob,do_unlink=True)
+            if ob and s.boundary_curve_object!=ob:
+                if boundary_curve_owned(ob):
+                    boundary_curve_remove(ob); curve=None
+                else: bpy.data.objects.remove(ob,do_unlink=True)
             if curve and not curve.users: bpy.data.curves.remove(curve)
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
@@ -508,6 +595,10 @@ class MRS_OT_boundary_curve_manage(bpy.types.Operator):
         if self.action=='DELETE':
             s.boundary_curve_object=None; boundary_curve_remove(ob)
         elif c.view_layer.objects.get(ob.name):
+            if self.action=='SHOW':
+                try: boundary_curve_color_set(s,tuple(ob.color[:3]))
+                except Exception as ex:
+                    self.report({'ERROR'},str(ex)); return {'CANCELLED'}
             ob.hide_set(self.action=='HIDE')
         else: return {'CANCELLED'}
         if c.area: c.area.tag_redraw()
@@ -1805,14 +1896,14 @@ def extraction_region_draw():
 class MRS_OT_extraction_pick_rim(bpy.types.Operator):
     bl_idname='mrs.extraction_pick_rim'
     bl_label='Pick displayed rim / 表示中の穴を選択'
-    bl_description='オレンジの輪郭をクリックして抽出用の穴を1つ選ぶ。Edit Modeに入らず選択できる。近くに複数の輪郭がある場合は視点を変えて選ぶ'
+    bl_description='オレンジの輪郭をクリックして共通の穴を1つ選ぶ。面抽出・推定面・個別境界線カーブで同じ選択を使用。編集モード不要'
     bl_options={'REGISTER','UNDO'}
     def invoke(self,c,e):
-        s=c.scene.mrs; ref=s.projection_source
+        s=c.scene.mrs; ref=s.guide_source or s.projection_source
         if not c.area or c.area.type!='VIEW_3D' or not ref or projection_preview.get('ref')!=ref or not projection_preview.get('loops'):
             self.report({'ERROR'},'先に基準ZEISSの境界を取得・表示してください'); return {'CANCELLED'}
         self.ref=ref; self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW'); self.rv=c.space_data.region_3d
-        self.area.header_text_set('抽出するオレンジの穴輪郭をクリック / Esc: 中止')
+        self.area.header_text_set('オレンジの穴輪郭をクリック / Esc: 中止')
         c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
     def modal(self,c,e):
         if e.type=='ESC':
@@ -1823,7 +1914,7 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
         ref=self.ref; s=c.scene.mrs
         try:
             mesh=ref.data; counts=(len(mesh.vertices),len(mesh.edges),len(mesh.polygons))
-            if projection_preview.get('ref')!=ref or projection_preview.get('counts')!=counts or s.projection_source!=ref: raise ValueError('境界を再取得してください')
+            if projection_preview.get('ref')!=ref or projection_preview.get('counts')!=counts or (s.guide_source or s.projection_source)!=ref: raise ValueError('境界を再取得してください')
             best=None; score=12.0
             for loop in projection_preview['loops']:
                 pts=[vu.location_3d_to_region_2d(self.region,self.rv,ref.matrix_world@mesh.vertices[i].co) for i in loop]
@@ -1834,13 +1925,14 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
                     if dist<score: score=dist; best=loop
             if best is None:
                 self.report({'INFO'},'穴の輪郭線の近くをクリックしてください'); return {'RUNNING_MODAL'}
-            s.extraction_rim_ref=ref
-            s.extraction_filled_target=None
+            raw=json.dumps(dict(ids=best,closed=True,coords=[list(mesh.vertices[i].co) for i in best],counts=list(counts)))
+            if s.guide_source!=ref: s.guide_source=ref
+            s.guide_boundary_data=raw; s.guide_dirty=True
+            s.extraction_rim_ref=ref; s.extraction_rim_data=raw; s.extraction_filled_target=None
             points=[ref.matrix_world@mesh.vertices[i].co for i in best]
             projection_preview['selected_batch']=batch_for_shader(gpu.shader.from_builtin('UNIFORM_COLOR'),'LINE_STRIP',{'pos':points+[points[0]]})
-            s.extraction_rim_data=json.dumps(dict(ids=best,closed=True,coords=[list(mesh.vertices[i].co) for i in best],counts=list(counts)))
-            s.workflow_step=1
-            self.report({'INFO'},f'抽出用の穴を選択: {len(best)} 頂点')
+            if s.workflow_active and s.projection_source==ref: s.workflow_step=1
+            self.report({'INFO'},f'共通の穴を選択: {len(best)} 頂点')
             self.area.header_text_set(None); self.area.tag_redraw(); return {'FINISHED'}
         except Exception as ex:
             self.area.header_text_set(None); self.report({'ERROR'},str(ex)); return {'CANCELLED'}
@@ -2217,9 +2309,26 @@ def guide_redraw(c):
         for area in win.screen.areas:
             if area.type=='VIEW_3D': area.tag_redraw()
 
+def boundary_read_selected(ref,raw,require_winding=True):
+    # Common click selection has arbitrary loop direction. For the guide only,
+    # align it to existing face winding; curve geometry needs no winding.
+    try:
+        return bridge_read(ref,raw)
+    except ValueError as ex:
+        if 'Face winding changed' not in str(ex): raise
+    data=json.loads(raw)
+    data['ids'].reverse(); data['coords'].reverse()
+    try:
+        return bridge_read(ref,json.dumps(data))
+    except ValueError as ex:
+        if require_winding or 'Face winding changed' not in str(ex): raise
+    ids=data['ids']
+    if ref.matrix_world.to_3x3().determinant()<0: ids=list(reversed(ids))
+    return ids,data['closed'],[ref.matrix_world@ref.data.vertices[i].co for i in ids]
+
 def guide_fit(ref,raw,rings,resolution):
     from mathutils.geometry import delaunay_2d_cdt
-    ids,closed,pts=bridge_read(ref,raw)
+    ids,closed,pts=boundary_read_selected(ref,raw)
     if not closed or len(ids)<3: raise ValueError('閉じた境界を1つ登録してください')
     if len(ids)>30000: raise ValueError('境界が長すぎます（30000頂点まで）')
     # Opposite to the existing face winding, so the guide normal follows the exterior.
@@ -2477,7 +2586,7 @@ def draw_guide_workflow(box,c):
     def tr(en,jp): return jp if ja else en
     if s.guide_source and s.guide_boundary_data:
         box.label(text=tr('Registered reference: ','登録済み基準: ')+s.guide_source.name,icon='CHECKMARK')
-    else: box.label(text=tr('Register one hole above','上で穴を1つ登録してください'),icon='INFO')
+    else: box.label(text=tr('Pick one displayed rim above','上で表示中の穴の輪郭を選択してください'),icon='INFO')
     box.label(text=tr('Generate in Object Mode','Object Modeで推定面を生成'))
     box.prop(s,'guide_rings',text=tr('Reference rings','周辺の参照範囲（段数）'))
     numeric_help(box,s,'guide_rings')
@@ -2541,6 +2650,8 @@ class MRS_OT_boundary_clear_registration(bpy.types.Operator):
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
         s=c.scene.mrs; s.guide_boundary_data=''; s.guide_dirty=True
+        s.extraction_rim_ref=None; s.extraction_rim_data=''; s.extraction_filled_target=None
+        projection_preview.pop('selected_batch',None)
         if c.area: c.area.tag_redraw()
         return {'FINISHED'}
 
@@ -2558,25 +2669,26 @@ def draw_boundary_tools(box,c):
     row=box.row(); row.enabled=bool(s.guide_source and s.guide_source!=s.projection_target)
     row.operator('mrs.boundary_for_extraction',text=tr('Use this reference for extraction','面抽出の基準に使う'))
     box.separator()
-    box.label(text=tr('Register one hole (optional)','個別の穴を登録（必要時）'))
-    box.label(text=tr('Edit Mode: select one closed rim','編集モードで閉じた境界辺を1つ選択'))
-    box.operator('mrs.guide_capture',text=tr('Register selected hole','選択した穴の境界を登録'))
+    box.operator('mrs.extraction_pick_rim',text=tr('Pick displayed rim','表示中の穴の輪郭を選択'))
     if s.guide_source and s.guide_boundary_data:
         try: box.label(text=s.guide_source.name+' / '+str(len(json.loads(s.guide_boundary_data)['ids']))+tr(' vertices',' 頂点'),icon='CHECKMARK')
         except Exception: box.label(text=tr('Register again','再登録してください'))
-        box.operator('mrs.boundary_clear_registration',text=tr('Clear registration','穴の登録を解除'))
+        box.operator('mrs.boundary_clear_registration',text=tr('Clear selection','穴の選択を解除'))
     sub=box.box()
     sub.prop(s,'show_boundary_curve',text=tr('Boundary curves','境界線カーブ'),icon='TRIA_DOWN' if s.show_boundary_curve else 'TRIA_RIGHT',emboss=False)
     if s.show_boundary_curve:
         sub.prop(s,'boundary_curve_scope',text=tr('Scope','対象範囲'))
         sub.prop(s,'boundary_width',text=tr('Line thickness (radius)','線の太さ（半径）'))
         numeric_help(sub,s,'boundary_width')
+        sub.prop(s,'boundary_curve_color',text=tr('Boundary color','境界線の色'))
         sub.operator('mrs.boundary_curve',text=tr('Create / update curves','線カーブを生成・更新'))
         if boundary_curve_owned(s.boundary_curve_object):
             ob=s.boundary_curve_object
             sub.prop(ob.data,'bevel_depth',text=tr('Current curve radius','生成済みカーブの太さ'))
             if s.show_numeric_help and ja: sub.label(text='大きい＝太い線・即時反映')
-            sub.prop(ob,'color',text=tr('Object color','オブジェクト色'))
+            sub.operator('mrs.boundary_curve_material',text=tr('Apply / repair material','マテリアルを適用・修復'))
+            if c.space_data.type=='VIEW_3D' and c.space_data.shading.type=='SOLID' and c.space_data.shading.color_type not in {'MATERIAL','OBJECT'}:
+                sub.operator('mrs.boundary_curve_solid_color',text=tr('Show material colors in Solid','ソリッドでマテリアル色を表示'))
             row=sub.row(align=True)
             for action,en,jp in (('SHOW','Show','表示'),('HIDE','Hide','非表示'),('DELETE','Delete','削除')):
                 row.operator('mrs.boundary_curve_manage',text=tr(en,jp)).action=action
@@ -3403,7 +3515,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_capture,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
