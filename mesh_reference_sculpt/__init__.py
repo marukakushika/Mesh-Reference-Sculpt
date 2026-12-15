@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,33,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -106,11 +106,11 @@ class MRSSettings(bpy.types.PropertyGroup):
     projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の基準メッシュ。選択範囲を作業メッシュへ投影します")
     projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の作業メッシュ。アクティブにして使用します")
     bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="基準メッシュ側の接合境界が登録されたメッシュ")
-    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="作業メッシュ側の接合境界が登録されたメッシュ")
+    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="接合相手の作業メッシュ。穴の境界はプレビュー中にクリックして選ぶ")
     bridge_a_data: StringProperty(default='',description="基準メッシュ側の登録境界情報")
     bridge_b_data: StringProperty(default='',description="作業メッシュ側の登録境界情報")
     bridge_smooth: IntProperty(default=0,min=0,max=10,description="0は直接接合。1以上で接合部を分割し追加頂点だけ平滑化。増やすほど滑らかになりやすい。元境界頂点は固定。次のプレビューに反映")
-    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="点打ちパッチの分割間隔の目安。小さいと面数増、大きいと粗くなる。分割上限あり。次のプレビューに反映。単位：ワールド座標単位（mm固定ではない）")
+    bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="穴埋め・点打ちパッチの分割間隔の目安。小さいと面数増、大きいと粗くなる。分割上限あり。次のプレビューに反映。単位：ワールド座標単位（mm固定ではない）")
     debris_faces: IntProperty(name='Maximum faces',default=100,min=0,description="旧連結成分除去の最大面数（枚）。大きいほど大きな小片も候補。面積条件が有効なら両方を満たす必要あり。次の判定に反映")
     debris_area: FloatProperty(name='Maximum world area (0 = disabled)',default=0,min=0,description="旧連結成分除去の最大面積（ワールド座標単位の二乗）。増やすと大きな小片も候補。0で面積条件無効。次の判定に反映")
     debris_all: BoolProperty(name='Keep largest component only',default=False,description="最大の連結成分以外をゴミとする")
@@ -1637,94 +1637,176 @@ def bridge_strip(a,b,closed,offset,smooth_steps):
             raise ValueError('Degenerate bridge; trim overlapping or coincident rims / 重複する境界を整理してください')
     return coords,faces
 
-class MRS_OT_bridge_capture(bpy.types.Operator):
-    bl_idname='mrs.bridge_capture'
-    bl_description="編集モードで選択した連続境界辺を接合側として登録します。分岐なしの1本の境界が必要です。"
-    bl_label='Register boundary / 境界線登録'
-    bl_options={'REGISTER','UNDO'}
-    side: EnumProperty(items=[('A','Reference mesh / 基準メッシュ',''),('B','Working mesh / 作業メッシュ','')])
-    def execute(self,c):
-        import bmesh
-        ob=c.object; s=c.scene.mrs
-        if not ob or ob.type!='MESH' or ob.mode!='EDIT':
-            self.report({'ERROR'},'編集モードで境界辺を選択してください'); return {'CANCELLED'}
-        try:
-            bm=bmesh.from_edit_mesh(ob.data)
-            edges=[e for e in bm.edges if e.select and not e.hide]
-            if not edges: raise ValueError('Select boundary edges / 境界辺を選択してください')
-            data=bridge_chain_data(ob,edges)
-            other=s.bridge_b if self.side=='A' else s.bridge_a
-            if ob==other: raise ValueError('Use two separate meshes / 別のメッシュを指定してください')
-            if self.side=='A': s.bridge_a=ob; s.bridge_a_data=json.dumps(data)
-            else: s.bridge_b=ob; s.bridge_b_data=json.dumps(data)
-            self.report({'INFO'},f'{self.side}: {len(data["ids"])} vertices / '+('Loop' if data['closed'] else 'Chain'))
-            return {'FINISHED'}
-        except Exception as ex:
-            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
-
-class MRS_OT_bridge_clear(bpy.types.Operator):
-    bl_idname='mrs.bridge_clear'
-    bl_description="基準メッシュ側と作業メッシュ側の接合境界登録を解除します。形状は変更しません。"
-    bl_label='Clear boundaries / 境界登録解除'
-    bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
-        s=c.scene.mrs; s.bridge_a=None; s.bridge_b=None; s.bridge_a_data=''; s.bridge_b_data=''
-        return {'FINISHED'}
-
 _bridge_preview_handlers=set()
+
+def bridge_raw_loop(ob,ids):
+    mesh=ob.data
+    return json.dumps(dict(ids=list(ids),closed=True,coords=[list(mesh.vertices[i].co) for i in ids],counts=[len(mesh.vertices),len(mesh.edges),len(mesh.polygons)]))
+
 class MRS_OT_bridge_seam(bpy.types.Operator):
     bl_idname='mrs.bridge_seam'
-    bl_description="登録した2つの境界を三角面で接合するプレビュー。Enterで別メッシュを生成、Escで中止。閉ループは左右矢印で対応位置を調整。"
-    bl_label='Preview seam / 接合プレビュー'
+    bl_description='共通の穴の輪郭から穴埋め、または相手側の輪郭をクリックして接合。Enterで別メッシュを生成、Escで中止。接合は左右矢印で対応位置を調整'
+    bl_label='Bridge / fill preview'
     bl_options={'REGISTER','UNDO','BLOCKING'}
+    kind: EnumProperty(items=[('FILL','Fill hole','選択済みの穴だけを埋める'),('JOIN','Join boundaries','別メッシュの穴と接合する')],default='FILL')
+
     def invoke(self,c,e):
         s=c.scene.mrs
-        if not c.preferences.edit.use_global_undo or c.mode!='OBJECT' or c.area.type!='VIEW_3D':
-            self.report({'ERROR'},'Object Mode and Global Undo required / Object Mode・Global Undoが必要'); return {'CANCELLED'}
+        self.handle=None; self.previous_sculpt=None; self.area=c.area
+        if not c.preferences.edit.use_global_undo or c.mode not in {'OBJECT','SCULPT'} or not c.area or c.area.type!='VIEW_3D':
+            self.report({'ERROR'},'Object/Sculpt ModeとGlobal Undoが必要です'); return {'CANCELLED'}
         try:
-            self.a=s.bridge_a; self.b=s.bridge_b
-            if not self.a or not self.b or self.a==self.b: raise ValueError('Register two separate meshes / 別々のメッシュの境界を登録')
-            ia,ca,pa=bridge_read(self.a,s.bridge_a_data); ib,cb,pb=bridge_read(self.b,s.bridge_b_data)
-            if ca!=cb: raise ValueError('Both boundaries must be open chains or both closed loops / 両方を開いた線または閉じた輪にそろえてください')
-            self.ia=ia; self.ib=list(reversed(ib)); self.closed=ca
-            self.pa=pa; self.pb=list(reversed(pb)); self.offset=0; self.steps=s.bridge_smooth
-            self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW')
-            self.coords,self.faces=bridge_strip(self.pa,self.pb,ca,0,self.steps)
-            self.build_batches()
+            self.a,self.raw_a=extraction_setup_reference(s)
+            if not self.a or not self.raw_a: raise ValueError('先に「穴の境界」で穴を選択してください')
+            self.b=s.bridge_b if self.kind=='JOIN' else None
+            if self.kind=='JOIN' and (not self.b or self.a==self.b or self.b.type!='MESH' or not self.b.visible_get()):
+                raise ValueError('表示中の別の接合相手メッシュを指定してください')
+            if c.mode=='SCULPT':
+                if c.object.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
+                self.previous_sculpt=c.object
+                bpy.ops.object.mode_set(mode='OBJECT')
+            self.ia,self.closed,self.pa=boundary_read_selected(self.a,self.raw_a)
+            if not self.closed: raise ValueError('閉じた穴の輪郭を選択してください')
+            self.region=next(r for r in c.area.regions if r.type=='WINDOW')
+            self.rv=c.space_data.region_3d
+            self.offset=0; self.steps=s.bridge_smooth
+            self.coords=[]; self.faces=[]; self.ib=[]; self.pb=[]; self.raw_b=''
+            self.shader=gpu.shader.from_builtin('UNIFORM_COLOR')
+            self.patch=None; self.wire=None; self.candidate_batch=None; self.candidates=[]
+            self.rims=[]
+            if self.kind=='FILL':
+                extent=float(np.max(np.ptp(np.asarray(self.pa),axis=0)))
+                resolution=max(4,min(100,int(np.ceil(extent/s.bridge_spacing))))
+                coords,faces,_,_,ids,rim=guide_fit(self.a,self.raw_a,5,resolution,return_rim=True)
+                self.fill_ids=ids
+                rim_set=set(rim); order=rim+[i for i in range(len(coords)) if i not in rim_set]
+                mapping={old:new for new,old in enumerate(order)}
+                self.coords=[Vector(coords[i]) for i in order]
+                self.faces=[tuple(mapping[i] for i in f) for f in faces]
+                self.build_batches()
+            else:
+                if self.b.mode!='OBJECT' or self.b.data.shape_keys or any(m.show_viewport for m in self.b.modifiers):
+                    raise ValueError('接合相手はモディファイア・シェイプキーのないObject Modeメッシュを使用してください')
+                loops=boundary_loops(self.b.data)
+                if not loops: raise ValueError('接合相手に閉じた穴がありません')
+                self.b_counts=(len(self.b.data.vertices),len(self.b.data.edges),len(self.b.data.polygons))
+                self.b_matrix=self.b.matrix_world.copy()
+                lines=[]
+                for ids in loops:
+                    pts=[self.b.matrix_world@self.b.data.vertices[i].co for i in ids]
+                    self.candidates.append((ids,pts))
+                    for x,y in zip(pts,pts[1:]+pts[:1]): lines.extend((x,y))
+                self.candidate_batch=batch_for_shader(self.shader,'LINES',{'pos':lines})
+                self.build_batches()
             self.handle=bpy.types.SpaceView3D.draw_handler_add(self._draw_preview,(),'WINDOW','POST_VIEW')
             _bridge_preview_handlers.add(self.handle)
             self.header(); c.window_manager.modal_handler_add(self); self.area.tag_redraw()
             return {'RUNNING_MODAL'}
         except Exception as ex:
+            self.finish(c,restore=True)
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+
     def build_batches(self):
-        self.shader=gpu.shader.from_builtin('UNIFORM_COLOR')
-        self.patch=batch_for_shader(self.shader,'TRIS',{'pos':self.coords},indices=self.faces)
+        self.patch=batch_for_shader(self.shader,'TRIS',{'pos':self.coords},indices=self.faces) if self.faces else None
         edges=list({tuple(sorted((t[i],t[(i+1)%3]))) for t in self.faces for i in range(3)})
-        self.wire=batch_for_shader(self.shader,'LINES',{'pos':self.coords},indices=edges)
-        self.rims=[batch_for_shader(self.shader,'LINE_STRIP',{'pos':p+([p[0]] if self.closed else [])}) for p in (self.pa,self.pb)]
+        self.wire=batch_for_shader(self.shader,'LINES',{'pos':self.coords},indices=edges) if edges else None
+        self.rims=[batch_for_shader(self.shader,'LINE_STRIP',{'pos':p+[p[0]]}) for p in (self.pa,self.pb) if p]
+
     def header(self):
-        self.area.header_text_set(f'Bridge {len(self.faces)} triangles | Enter: confirm | Esc: cancel | Left/Right: loop offset {self.offset}')
+        if self.kind=='JOIN' and not self.raw_b:
+            msg='接合相手の青い穴輪郭をクリック / Esc: 中止'
+        elif self.kind=='JOIN':
+            msg=f'接合 {len(self.faces)} 三角面 | Enter: 確定 | Esc: 中止 | 左右: 対応位置 | 別の青い輪郭で変更'
+        else: msg=f'穴埋め {len(self.faces)} 三角面 | Enter: 確定 | Esc: 中止'
+        self.area.header_text_set(msg)
+
     def _draw_preview(self):
         if bpy.context.area!=self.area: return
         gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('LESS_EQUAL')
         try:
             self.shader.bind()
-            self.shader.uniform_float('color',(.1,.9,.45,.32)); self.patch.draw(self.shader)
-            self.shader.uniform_float('color',(.1,.9,.45,1)); self.wire.draw(self.shader)
-            for batch,col in zip(self.rims,((.1,.55,1,1),(1,.5,.1,1))):
+            if self.candidate_batch:
+                self.shader.uniform_float('color',(.15,.55,1.,.9)); self.candidate_batch.draw(self.shader)
+            if self.patch:
+                self.shader.uniform_float('color',(.1,.9,.45,.32)); self.patch.draw(self.shader)
+            if self.wire:
+                self.shader.uniform_float('color',(.1,.9,.45,.8)); self.wire.draw(self.shader)
+            for batch,col in zip(self.rims,((1.,.5,.1,1.),(.15,1.,.45,1.))):
                 self.shader.uniform_float('color',col); batch.draw(self.shader)
         finally:
             gpu.state.blend_set('NONE'); gpu.state.depth_test_set('NONE')
-    def finish(self):
-        if self.handle in _bridge_preview_handlers:
+
+    def finish(self,c,restore=False):
+        if self.handle is not None and self.handle in _bridge_preview_handlers:
             bpy.types.SpaceView3D.draw_handler_remove(self.handle,'WINDOW'); _bridge_preview_handlers.discard(self.handle)
-        self.area.header_text_set(None); self.area.tag_redraw()
-    def cancel(self,c): self.finish()
-    def commit(self,c):
+        self.handle=None
+        if self.area: self.area.header_text_set(None); self.area.tag_redraw()
+        if restore and self.previous_sculpt and c.object==self.previous_sculpt and c.object.mode=='OBJECT':
+            try: bpy.ops.object.mode_set(mode='SCULPT')
+            except RuntimeError: pass
+
+    def cancel(self,c): self.finish(c,restore=True)
+
+    def pick_partner(self,c,e):
+        xy=Vector((e.mouse_x-self.region.x,e.mouse_y-self.region.y))
+        if not (0<=xy.x<self.region.width and 0<=xy.y<self.region.height): return False
+        mesh=self.b.data
+        if (len(mesh.vertices),len(mesh.edges),len(mesh.polygons))!=self.b_counts or self.b.matrix_world!=self.b_matrix:
+            raise ValueError('相手のメッシュが変化しました。プレビューを開き直してください')
+        best=None; score=12.
+        for ids,pts in self.candidates:
+            screen=[vu.location_3d_to_region_2d(self.region,self.rv,p) for p in pts]
+            for a,b in zip(screen,screen[1:]+screen[:1]):
+                if a is None or b is None: continue
+                d=b-a; t=max(0.,min(1.,(xy-a).dot(d)/d.length_squared)) if d.length_squared else 0.
+                dist=(xy-(a+d*t)).length
+                if dist<score: score=dist; best=ids
+        if best is None: return False
+        raw=bridge_raw_loop(self.b,best)
+        ib,closed,pb=boundary_read_selected(self.b,raw)
+        if not closed: raise ValueError('閉じた穴を選択してください')
+        pb=list(reversed(pb)); ib=list(reversed(ib))
+        coords,faces=bridge_strip(self.pa,pb,True,0,self.steps)
+        self.raw_b=raw; self.ib=ib; self.pb=pb; self.offset=0
+        self.coords,self.faces=coords,faces
+        self.build_batches(); self.header(); self.area.tag_redraw()
+        return True
+
+    def commit_fill(self,c):
+        import bmesh
+        ia,closed,pa=boundary_read_selected(self.a,self.raw_a)
+        if ia!=self.ia or not closed or any((x-y).length>1e-7 for x,y in zip(pa,self.pa)):
+            raise ValueError('プレビュー中に境界が変化しました')
+        # Keep the original mesh and its existing layers, add only new patch
+        # vertices/faces to a copy; rim indices are actual existing vertices.
+        mesh=self.a.data.copy(); mesh.name=self.a.data.name+'_Filled'
+        bm=bmesh.new(); out=None
+        try:
+            bm.from_mesh(mesh); bm.verts.ensure_lookup_table()
+            mapping=[bm.verts[i] for i in self.fill_ids]
+            inv=self.a.matrix_world.inverted()
+            for p in self.coords[len(mapping):]: mapping.append(bm.verts.new(inv@p))
+            tag=bm.faces.layers.int.get('mrs_bridge_patch') or bm.faces.layers.int.new('mrs_bridge_patch')
+            flip=self.a.matrix_world.to_3x3().determinant()<0
+            for f in self.faces:
+                face=bm.faces.new([mapping[i] for i in (tuple(reversed(f)) if flip else f)])
+                face[tag]=1
+            bm.normal_update(); bm.to_mesh(mesh); mesh.update()
+            out=bpy.data.objects.new(self.a.name+'_Filled',mesh)
+            c.collection.objects.link(out); out.matrix_world=self.a.matrix_world.copy()
+            out['mrs_bridge_faces']=len(self.faces)
+        except Exception:
+            if out: bpy.data.objects.remove(out,do_unlink=True)
+            if not mesh.users: bpy.data.meshes.remove(mesh)
+            raise
+        finally: bm.free()
+        for ob in c.selected_objects: ob.select_set(False)
+        out.select_set(True); c.view_layer.objects.active=out
+        if c.view_layer.objects.get(self.a.name): self.a.hide_set(True)
+
+    def commit_join(self,c):
         # Revalidate before writing; a preview never edits the original meshes.
-        s=c.scene.mrs
-        ia,ca,pa=bridge_read(self.a,s.bridge_a_data); ib,cb,pb=bridge_read(self.b,s.bridge_b_data)
+        ia,ca,pa=boundary_read_selected(self.a,self.raw_a); ib,cb,pb=boundary_read_selected(self.b,self.raw_b)
         if ia!=self.ia or list(reversed(ib))!=self.ib or ca!=self.closed or cb!=self.closed or any((x-y).length>1e-7 for x,y in zip(pa,self.pa)) or any((x-y).length>1e-7 for x,y in zip(reversed(pb),self.pb)):
             raise ValueError('Boundary changed during preview / 境界が変化しました')
         # Build a separate joined mesh. Patch indices reuse actual boundary vertices.
@@ -1760,15 +1842,23 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
             if c.view_layer.objects.get(ob.name): ob.hide_set(True)
     def modal(self,c,e):
         if e.value!='PRESS': return {'PASS_THROUGH'}
-        if e.type in {'ESC','RIGHTMOUSE'}: self.finish(); return {'CANCELLED'}
-        if e.type in {'RET','NUMPAD_ENTER'}:
+        if e.type in {'ESC','RIGHTMOUSE'}: self.finish(c,restore=True); return {'CANCELLED'}
+        if self.kind=='JOIN' and e.type=='LEFTMOUSE':
             try:
-                self.commit(c); self.finish()
-                self.report({'INFO'},f'Joined with {len(self.faces)} triangles / 接合完了')
+                if self.pick_partner(c,e): return {'RUNNING_MODAL'}
+            except Exception as ex: self.report({'WARNING'},str(ex))
+            return {'PASS_THROUGH'}
+        if e.type in {'RET','NUMPAD_ENTER'}:
+            if not self.faces:
+                self.report({'WARNING'},'接合相手の穴の輪郭をクリックしてください'); return {'RUNNING_MODAL'}
+            try:
+                if self.kind=='FILL': self.commit_fill(c)
+                else: self.commit_join(c)
+                self.finish(c); self.report({'INFO'},f'生成完了: {len(self.faces)} 三角面')
                 return {'FINISHED'}
             except Exception as ex:
-                self.report({'ERROR'},str(ex)); self.finish(); return {'CANCELLED'}
-        if self.closed and e.type in {'LEFT_ARROW','RIGHT_ARROW'}:
+                self.report({'ERROR'},str(ex)); self.finish(c,restore=True); return {'CANCELLED'}
+        if self.kind=='JOIN' and self.raw_b and e.type in {'LEFT_ARROW','RIGHT_ARROW'}:
             offset=self.offset+(1 if e.type=='RIGHT_ARROW' else -1)
             try:
                 self.coords,self.faces=bridge_strip(self.pa,self.pb,True,offset,self.steps)
@@ -2292,7 +2382,7 @@ def boundary_read_selected(ref,raw,require_winding=True):
     if ref.matrix_world.to_3x3().determinant()<0: ids=list(reversed(ids))
     return ids,data['closed'],[ref.matrix_world@ref.data.vertices[i].co for i in ids]
 
-def guide_fit(ref,raw,rings,resolution):
+def guide_fit(ref,raw,rings,resolution,return_rim=False):
     from mathutils.geometry import delaunay_2d_cdt
     ids,closed,pts=boundary_read_selected(ref,raw)
     if not closed or len(ids)<3: raise ValueError('閉じた境界を1つ登録してください')
@@ -2401,6 +2491,8 @@ def guide_fit(ref,raw,rings,resolution):
         x,y,z=xy_out[list(f)]; ab=y-x; ac=z-x
         if ab[0]*ac[1]-ab[1]*ac[0]<0: f=(f[0],f[2],f[1])
         oriented.append(f)
+    if return_rim:
+        return world.tolist(),oriented,axis.tolist(),quad,ids,[remap[rim_map[i]] for i in range(nr)]
     return world.tolist(),oriented,axis.tolist(),quad
 
 class MRS_OT_guide_capture(bpy.types.Operator):
@@ -3422,27 +3514,25 @@ class MRS_PT_panel(bpy.types.Panel):
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
             bridge_panel=box
+            ref,raw=extraction_setup_reference(s)
             box=bridge_panel.box()
-            box.label(text=tr('Join boundaries','境界の接合'),icon='MOD_BOOLEAN')
-            for side,ob,raw in (('A',s.bridge_a,s.bridge_a_data),('B',s.bridge_b,s.bridge_b_data)):
-                label=tr('Reference mesh','基準メッシュ') if side=='A' else tr('Working mesh','作業メッシュ')
-                col=box.column(align=True)
-                col.label(text=label)
-                col.operator('mrs.bridge_capture',text=tr('Register boundary','境界を登録')).side=side
-                if ob and raw:
-                    try: box.label(text=f'{ob.name}: {len(json.loads(raw)["ids"])} vertices')
-                    except Exception: box.label(text=tr('Register again','再登録してください'))
-            ui_lines(box,tr('Edit Mode: select edges','編集モード：境界を選択'),tr('Object Mode: preview','Object Mode：プレビュー'))
-            box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','平滑化回数'))
-            numeric_help(box,s,'bridge_smooth')
-            row=box.row(); row.scale_y=1.3
-            row.operator('mrs.bridge_seam',text=tr('Preview and join (Enter)','接合プレビュー'))
-            box.label(text=tr('Enter: confirm','Enter：確定'))
-            box.operator('mrs.bridge_clear',text=tr('Clear registered boundaries','境界登録を解除'))
-            box=bridge_panel.box()
-            box.label(text=tr('Point patch','点打ちパッチ'),icon='MESH_DATA')
+            box.label(text=tr('Selected hole','選択済みの穴'),icon='CHECKMARK' if ref and raw else 'INFO')
+            if ref and raw: box.label(text=ref.name)
+            else: box.label(text=tr('Choose a rim in Hole boundaries','「穴の境界」で穴を選択'))
             box.prop(s,'bridge_spacing',text=tr('Mesh spacing','メッシュ間隔'))
             numeric_help(box,s,'bridge_spacing')
+            row=box.row(); row.scale_y=1.3; row.enabled=bool(ref and raw)
+            row.operator('mrs.bridge_seam',text=tr('Fill hole preview','穴埋めプレビュー')).kind='FILL'
+            box=bridge_panel.box()
+            box.label(text=tr('Join two meshes','2メッシュの接合'),icon='MOD_BOOLEAN')
+            mesh_field(box,s,'bridge_b',tr('Partner mesh','接合相手メッシュ'))
+            box.prop(s,'bridge_smooth',text=tr('New seam smoothing steps','平滑化回数'))
+            numeric_help(box,s,'bridge_smooth')
+            row=box.row(); row.scale_y=1.3; row.enabled=bool(ref and raw and s.bridge_b and s.bridge_b!=ref)
+            row.operator('mrs.bridge_seam',text=tr('Join preview','接合プレビュー')).kind='JOIN'
+            ui_lines(box,tr('Click the blue partner rim','青い相手輪郭をクリック'),tr('Enter: confirm / Esc: cancel','Enter：確定／Esc：中止'))
+            box=bridge_panel.box()
+            box.label(text=tr('Point patch','点打ちパッチ'),icon='MESH_DATA')
             box.operator('mrs.bridge',text=tr('Start picking points','点を打つ'))
             ui_lines(box,tr('Pick 3+ points in order','外周順に3点以上'),tr('Enter: create surface','Enter：面を作成'))
         box=section('clone','Surface clone stamp','形状コピースタンプ')
@@ -3461,7 +3551,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_seam,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
