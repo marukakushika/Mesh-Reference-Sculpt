@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -986,7 +986,18 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
     bl_label='Exclude mask over existing surface'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
-    execute=MRS_OT_hole_limit.execute
+    def execute(self,c):
+        if self.cleanup:
+            s=c.scene.mrs; ob=s.cleanup_target; ref=s.cleanup_source
+            if not c.preferences.edit.use_global_undo:
+                self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
+            if not ob or not ref or ob==ref or ob.type!='MESH' or ref.type!='MESH' or ob.data.users>1:
+                self.report({'ERROR'},'別々の基準・作業メッシュを指定してください'); return {'CANCELLED'}
+            if c.mode not in {'OBJECT','SCULPT'}:
+                self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
+            if c.object!=ob or not ob.visible_get():
+                if bpy.ops.mrs.cleanup_activate()!={'FINISHED'}: return {'CANCELLED'}
+        return MRS_OT_hole_limit.execute(self,c)
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
     def _process(self,c):
@@ -995,7 +1006,7 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
             self.report({'ERROR'},'Select separate reference and target meshes; disable Dyntopo'); return {'CANCELLED'}
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Enable Global Undo'); return {'CANCELLED'}
-        sculpt=ob.mode=='SCULPT'
+        sculpt=ob.mode=='SCULPT'; mask_applied=False
         try:
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             mesh=ob.data; mask=mesh.attributes.get('.sculpt_mask')
@@ -1079,12 +1090,22 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
             mesh.update(); ob.update_tag()
             if self.cleanup:
                 s.cleanup_ready=True; s.cleanup_ready_target=ob; s.cleanup_ready_source=ref
+                mask_applied=True
             self.report({'INFO'},f'穴の保護: {hole_kept} 頂点 / ゴミ判定: {removed} / 逆向き保護: {opposite}')
             return {'FINISHED'}
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
-            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if (sculpt or (self.cleanup and mask_applied)) and c.object==ob and ob.mode=='OBJECT':
+                try: bpy.ops.object.mode_set(mode='SCULPT')
+                except RuntimeError:
+                    self.report({'WARNING'},'マスクは保持されていますが、スカルプトモードに切り替えられませんでした')
+            if self.cleanup and mask_applied and c.object==ob and ob.mode=='SCULPT':
+                if c.space_data and c.space_data.type=='VIEW_3D':
+                    overlay=c.space_data.overlay
+                    overlay.show_overlays=True
+                    if hasattr(overlay,'show_sculpt_mask'): overlay.show_sculpt_mask=True
+            if c.area: c.area.tag_redraw()
 
 class MRS_OT_native_mask_adjust(bpy.types.Operator):
     bl_idname='mrs.native_mask_adjust'
@@ -2429,7 +2450,7 @@ def draw_cleanup_workflow(box,c):
         body.label(text=tr('Test only outside the hole','穴の外側だけゴミ判定'))
         row=body.row(); row.scale_y=1.4
         row.operator('mrs.purge_overlap',text=tr('Find debris outside hole','穴の外側をゴミ判定')).cleanup=True
-        body.label(text=tr('Wait for completion; Esc cancels','Esc：中断'))
+        body.label(text=tr('Sculpt Mode after calculation; Esc cancels','完了後スカルプトへ／Esc：中断'))
         if cleanup_is_ready(s): body.label(text=tr('Keep mask available','残すマスクあり'),icon='CHECKMARK')
     elif step==2:
         body.prop(s,'base_mask_steps',text=tr('Mask adjustment steps','拡縮の段数'))
@@ -3637,7 +3658,7 @@ def draw_clone_tools(box,c):
     box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
-    bl_label='Mesh Reference Sculpt v0.34.3'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
+    bl_label='Mesh Reference Sculpt v0.34.4'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
