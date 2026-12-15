@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1931,7 +1931,6 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
             s.extraction_rim_ref=ref; s.extraction_rim_data=raw; s.extraction_filled_target=None
             points=[ref.matrix_world@mesh.vertices[i].co for i in best]
             projection_preview['selected_batch']=batch_for_shader(gpu.shader.from_builtin('UNIFORM_COLOR'),'LINE_STRIP',{'pos':points+[points[0]]})
-            if s.workflow_active and s.projection_source==ref: s.workflow_step=1
             self.report({'INFO'},f'共通の穴を選択: {len(best)} 頂点')
             self.area.header_text_set(None); self.area.tag_redraw(); return {'FINISHED'}
         except Exception as ex:
@@ -2024,11 +2023,19 @@ class MRS_OT_extraction_region(bpy.types.Operator):
             if c.area: c.area.tag_redraw()
 
 WORKFLOW_STEPS=(
-    ('Mesh and rim','メッシュ・穴の指定'),
+    ('Choose CT','作業メッシュの指定'),
     ('Region and fill','領域指定・一括塗り'),
     ('Manual edit (optional)','手塗り（任意）'),
     ('Extract surface','面出し'),
 )
+
+def extraction_setup_reference(s):
+    # The shared boundary selection is the single source of truth.
+    if s.guide_source and s.guide_boundary_data:
+        return s.guide_source,s.guide_boundary_data
+    if s.extraction_rim_ref and s.extraction_rim_data:
+        return s.extraction_rim_ref,s.extraction_rim_data
+    return None,''
 
 class MRS_OT_workflow_open(bpy.types.Operator):
     bl_idname='mrs.workflow_open'
@@ -2039,6 +2046,9 @@ class MRS_OT_workflow_open(bpy.types.Operator):
         s=c.scene.mrs
         if not s.workflow_active: s.workflow_step=0
         s.workflow_active=True
+        if s.workflow_step==0:
+            ref,raw=extraction_setup_reference(s)
+            if ref and ref!=s.projection_target: s.projection_source=ref
         if c.area: c.area.tag_redraw()
         # Keep the workflow in a real sidebar region, not a transient popup.
         if c.area and c.area.type=='VIEW_3D': c.space_data.show_region_ui=True
@@ -2046,7 +2056,7 @@ class MRS_OT_workflow_open(bpy.types.Operator):
 
 class MRS_OT_workflow_nav(bpy.types.Operator):
     bl_idname='mrs.workflow_nav'
-    bl_description="抽出パネルのステップを移動・先頭に戻す・終了します。処理の実行やUndoはしません。"
+    bl_description="次へ進む・戻る・終了。最初の次へでは選択済みの穴を引き継ぎCTをスカルプトモードに切り替えます。"
     bl_label='Extraction workflow navigation'
     bl_options={'INTERNAL'}
     action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
@@ -2054,6 +2064,25 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
         s=c.scene.mrs
         if self.action=='PREV': s.workflow_step=max(0,s.workflow_step-1)
         elif self.action=='NEXT':
+            if s.workflow_step==0:
+                ref,raw=extraction_setup_reference(s); ob=s.projection_target
+                if not ref or not raw:
+                    self.report({'WARNING'},'先に「穴の境界」で穴の輪郭を選択してください'); return {'CANCELLED'}
+                if not ob or ob==ref or ob.type!='MESH' or ref.type!='MESH' or ref.mode!='OBJECT':
+                    self.report({'WARNING'},'基準ZEISSとは別のCTメッシュを指定してください'); return {'CANCELLED'}
+                if ob.data.users>1 or any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+                    self.report({'WARNING'},'CTは共有データ・未適用モディファイア・シェイプキー・Dyntopoなしで使用してください'); return {'CANCELLED'}
+                try:
+                    d=json.loads(raw)
+                    if not d['closed'] or d['counts']!=[len(ref.data.vertices),len(ref.data.edges),len(ref.data.polygons)]:
+                        raise ValueError('穴の輪郭を選び直してください')
+                    for i,p in zip(d['ids'],d['coords']):
+                        if (ref.data.vertices[i].co-Vector(p)).length>1e-7: raise ValueError('穴の輪郭を選び直してください')
+                    s.projection_source=ref; s.extraction_rim_ref=ref; s.extraction_rim_data=raw
+                    if bpy.ops.mrs.extraction_activate()!={'FINISHED'}: return {'CANCELLED'}
+                    if ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
+                except Exception as ex:
+                    self.report({'ERROR'},str(ex)); return {'CANCELLED'}
             if s.workflow_step in (1,2) and (not s.projection_target or s.extraction_filled_target!=s.projection_target or extraction_region_ready(s)):
                 self.report({'WARNING'},'先に全部塗る・領域を自動解除を実行してください'); return {'CANCELLED'}
             s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
@@ -2080,16 +2109,16 @@ def draw_extraction_workflow(layout,c):
     box.label(text=f'{step+1} / {len(WORKFLOW_STEPS)}  '+WORKFLOW_STEPS[step][int(ja)])
     body=box.column(align=True)
     if step==0:
-        body.prop(s,'projection_source',text=tr('Base (ZEISS)','ベース（ZEISS）'))
-        body.prop(s,'projection_target',text=tr('Working (CT)','作業メッシュ（CT）'))
-        if s.guide_source and s.guide_source!=s.projection_source:
-            body.operator('mrs.boundary_for_extraction',text=tr('Use common boundary reference','共通の穴の境界の基準を使う'))
-        body.operator('mrs.extraction_activate',text=tr('Activate CT','CTをスカルプト対象にする'))
-        body.prop(s,'show_boundary',text=tr('Common boundary tools','共通の穴の境界メニュー'),toggle=True)
-        body.operator('mrs.extraction_pick_rim',text=tr('Pick displayed rim','表示中の穴の輪郭を選択'))
-        if (s.extraction_rim_ref==s.projection_source and s.extraction_rim_data) or (s.guide_source==s.projection_source and s.guide_boundary_data):
-            body.label(text=tr('Rim registered','穴の輪郭登録済み'),icon='CHECKMARK')
-        else: body.label(text=tr('Display boundaries or register one hole','境界を表示・または個別穴を登録'))
+        ref,raw=extraction_setup_reference(s)
+        if ref and raw:
+            body.label(text=tr('ZEISS: ','ZEISS：')+ref.name,icon='CHECKMARK')
+            body.label(text=tr('Selected hole ready','選択済みの穴を使用'),icon='CHECKMARK')
+        else:
+            body.label(text=tr('First select a rim in Hole Boundaries','先に「穴の境界」で輪郭を選択'),icon='INFO')
+            if not s.show_boundary:
+                body.prop(s,'show_boundary',text=tr('Open Hole Boundaries','穴の境界を開く'),toggle=True)
+        body.prop(s,'projection_target',text=tr('CT mesh','CTメッシュ'))
+        body.label(text=tr('Next automatically enters Sculpt Mode','次へ進むと自動でスカルプトモードへ'))
     elif step==1:
         body.prop(s,'extraction_margin',text=tr('Region margin','輪郭余白'))
         if s.show_numeric_help and ja: body.label(text='正＝拡大／負＝縮小（実距離）')
@@ -2103,7 +2132,8 @@ def draw_extraction_workflow(layout,c):
     elif step==2:
         body.label(text=tr('Native Sculpt Mask: add or erase if needed','必要なら標準マスクブラシで手塗り'))
         body.label(text=tr('Region released; mask retained','領域解除済み・マスクは保持'))
-        body.operator('mrs.extraction_activate',text=tr('Activate CT','CTをスカルプト対象にする'))
+        if c.object!=s.projection_target or c.mode!='SCULPT':
+            body.operator('mrs.extraction_activate',text=tr('Return to Sculpt','スカルプトに戻る'))
         body.label(text=tr('Skip this step if no changes','手塗り不要なら次へ'))
     else:
         body.label(text=tr('Extract only current masked area','現在のマスク範囲を抽出'))
@@ -2115,7 +2145,13 @@ def draw_extraction_workflow(layout,c):
     row=box.row(align=True)
     back=row.row(align=True); back.enabled=step>0
     back.operator('mrs.workflow_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
-    if step<len(WORKFLOW_STEPS)-1: row.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
+    if step<len(WORKFLOW_STEPS)-1:
+        nxt=row.row(align=True)
+        if step==0:
+            ref,raw=extraction_setup_reference(s)
+            nxt.enabled=bool(ref and raw and s.projection_target and s.projection_target!=ref and s.projection_target.type=='MESH')
+        elif step==1: nxt.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
+        nxt.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
     else: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
     box.operator('mrs.workflow_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
 
