@@ -48,6 +48,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     extraction_rim_data: StringProperty(default='',description='画面から選択した閉じた穴の境界')
     extraction_region_target: PointerProperty(type=bpy.types.Object,description='現在の領域指定先CT')
     extraction_region_source: PointerProperty(type=bpy.types.Object,description='領域生成時の基準ZEISS')
+    extraction_filled_target: PointerProperty(type=bpy.types.Object,description='一括塗りを完了した作業CT')
     extraction_region_signature: StringProperty(default='',description='領域生成時の輪郭・余白設定')
     extraction_margin: FloatProperty(default=0,precision=4,description='穴の輪郭を局所平面へ投影した領域の余白。正で拡大、負で縮小。ワールド座標単位。変更後は領域を再生成。奥行きや面の向きは判定しない')
     show_boundary: BoolProperty(default=False,description="共通の境界検出・カーブ・推定面を展開します")
@@ -189,7 +190,12 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
                 if ctx.scene.mrs.guide_source!=ref: return
                 shader.bind(); shader.uniform_float('color',(1,.35,.05,1))
                 gpu.state.depth_test_set('LESS_EQUAL')
-                try: batch.draw(shader)
+                try:
+                    batch.draw(shader)
+                    selected=projection_preview.get('selected_batch')
+                    if selected:
+                        shader.uniform_float('color',(.15,1.,.45,1.))
+                        selected.draw(shader)
                 finally: gpu.state.depth_test_set('NONE')
             except (ReferenceError,RuntimeError): pass
         projection_preview['handle']=bpy.types.SpaceView3D.draw_handler_add(draw,(),'WINDOW','POST_VIEW')
@@ -1736,11 +1742,12 @@ def extraction_footprint(ring,ob,margin):
     w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+2)
     grid=np.zeros((h,w),dtype=bool)
     pp=(poly-lo)/step
+    nxt=np.roll(pp,-1,axis=0)
     for row in range(h):
-        yy=row+.5; cuts=[]
-        for a,b in zip(pp,np.roll(pp,-1,axis=0)):
-            if (a[1]>yy)!=(b[1]>yy): cuts.append(a[0]+(yy-a[1])*(b[0]-a[0])/(b[1]-a[1]))
-        cuts.sort()
+        yy=row+.5
+        crossing=(pp[:,1]>yy)!=(nxt[:,1]>yy)
+        a,b=pp[crossing],nxt[crossing]
+        cuts=np.sort(a[:,0]+(yy-a[:,1])*(b[:,0]-a[:,0])/(b[:,1]-a[:,1]))
         for left,right in zip(cuts[::2],cuts[1::2]):
             grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
     if margin:
@@ -1828,6 +1835,9 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
             if best is None:
                 self.report({'INFO'},'穴の輪郭線の近くをクリックしてください'); return {'RUNNING_MODAL'}
             s.extraction_rim_ref=ref
+            s.extraction_filled_target=None
+            points=[ref.matrix_world@mesh.vertices[i].co for i in best]
+            projection_preview['selected_batch']=batch_for_shader(gpu.shader.from_builtin('UNIFORM_COLOR'),'LINE_STRIP',{'pos':points+[points[0]]})
             s.extraction_rim_data=json.dumps(dict(ids=best,closed=True,coords=[list(mesh.vertices[i].co) for i in best],counts=list(counts)))
             s.workflow_step=1
             self.report({'INFO'},f'抽出用の穴を選択: {len(best)} 頂点')
@@ -1889,6 +1899,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                     batch=batch_for_shader(shader,'TRIS',{'pos':coords[used]},indices=indices.reshape(-1,3))
                 # Remove an old transient region only after new one is computed.
                 extraction_clear_region(s,ob)
+                s.extraction_filled_target=None
                 clip_attribute(mesh,'mrs_clip_allowed','POINT',allowed)
                 ob['mrs_clip_on']=True
                 s.extraction_region_target=ob; s.extraction_region_source=ref
@@ -1905,6 +1916,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                 if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
                 mask.data.foreach_set('value',allowed.astype(np.float32))
                 extraction_clear_region(s,ob)
+                s.extraction_filled_target=ob
                 s.workflow_step=2
                 self.report({'INFO'},'指定領域を全塗り・領域指定を解除しました')
             else: extraction_clear_region(s,ob)
@@ -1946,7 +1958,10 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
     def execute(self,c):
         s=c.scene.mrs
         if self.action=='PREV': s.workflow_step=max(0,s.workflow_step-1)
-        elif self.action=='NEXT': s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
+        elif self.action=='NEXT':
+            if s.workflow_step in (1,2) and (not s.projection_target or s.extraction_filled_target!=s.projection_target or extraction_region_ready(s)):
+                self.report({'WARNING'},'先に全部塗る・領域を自動解除を実行してください'); return {'CANCELLED'}
+            s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
         elif self.action=='RESET': s.workflow_step=0
         else: s.workflow_active=False
         if c.area: c.area.tag_redraw()
@@ -1998,6 +2013,7 @@ def draw_extraction_workflow(layout,c):
     else:
         body.label(text=tr('Extract only current masked area','現在のマスク範囲を抽出'))
         row=body.row(); row.scale_y=1.5
+        row.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
         op=row.operator('mrs.extract_mask',text=tr('Extract surface','面出し')); op.masked=True; op.simple=True
         body.label(text=tr('New object; no automatic extra band','別メッシュ出力・輪郭帯の自動追加なし'))
         body.label(text=tr('Clean unwanted faces in cleanup','余分な面はゴミ取りで整頓'))
