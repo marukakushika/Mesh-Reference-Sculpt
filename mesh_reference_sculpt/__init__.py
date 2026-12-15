@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,6),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,7),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -3476,6 +3476,14 @@ class MRS_PT_panel(bpy.types.Panel):
             return box.column() if opened else None
         box=section('boundary','Hole boundaries','穴の境界')
         if box is not None: draw_boundary_tools(box,c)
+        row=l.row(); row.scale_y=1.5
+        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
+        if s.workflow_active:
+            draw_extraction_workflow(l,c)
+        row=l.row(); row.scale_y=1.5
+        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取り' if s.cleanup_active else 'ゴミ取り'),icon='MOD_BOOLEAN')
+        if s.cleanup_active:
+            draw_cleanup_workflow(l,c)
         box=section('bridge','Mesh Bridge','メッシュブリッジ')
         if box is not None:
             bridge_panel=box
@@ -3504,14 +3512,6 @@ class MRS_PT_panel(bpy.types.Panel):
             ui_lines(box,tr('Pick 3+ points in order','外周順に3点以上'),tr('Enter: create surface','Enter：面を作成'))
         box=section('clone','Surface clone stamp','形状コピースタンプ')
         if box is not None: draw_clone_tools(box,c)
-        row=l.row(); row.scale_y=1.5
-        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
-        if s.workflow_active:
-            draw_extraction_workflow(l,c)
-        row=l.row(); row.scale_y=1.5
-        row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取り' if s.cleanup_active else 'ゴミ取り'),icon='MOD_BOOLEAN')
-        if s.cleanup_active:
-            draw_cleanup_workflow(l,c)
         box=section('provenance','Color classification','色分け')
         if box is not None:
             draw_provenance(box,c)
