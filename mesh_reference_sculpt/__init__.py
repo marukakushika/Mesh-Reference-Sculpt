@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -2155,16 +2155,6 @@ def draw_extraction_workflow(layout,c):
     else: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
     box.operator('mrs.workflow_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
 
-class MRS_PT_extraction_popup(bpy.types.Panel):
-    bl_label='Surface extraction / 面の抽出'
-    bl_idname='MRS_PT_extraction_popup'
-    bl_space_type='VIEW_3D'
-    bl_region_type='HEADER'
-    bl_ui_units_x=17
-    def draw(self,c):
-        draw_extraction_workflow(self.layout,c)
-
-
 CLEANUP_STEPS=(
     ('Choose meshes','メッシュの指定'),
     ('Find redundant surfaces','既存表面上のゴミを判定'),
@@ -2290,16 +2280,6 @@ def draw_cleanup_workflow(layout,c):
         forward.operator('mrs.cleanup_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
     else: row.operator('mrs.cleanup_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
     box.operator('mrs.cleanup_nav',text=tr('Return to first step','最初のステップへ'),icon='LOOP_BACK').action='RESET'
-
-class MRS_PT_cleanup_popup(bpy.types.Panel):
-    bl_label='Surface cleanup / ゴミ取り'
-    bl_idname='MRS_PT_cleanup_popup'
-    bl_space_type='VIEW_3D'
-    bl_region_type='HEADER'
-    bl_ui_units_x=17
-    def draw(self,c):
-        draw_cleanup_workflow(self.layout,c)
-
 
 # Estimated surface guide: a local height-field fit, not a measured replacement.
 # Actual guide object is hidden/unselectable; a GPU overlay shows it in Solid/Sculpt.
@@ -3091,18 +3071,6 @@ class MRS_OT_provenance_nav(bpy.types.Operator):
         if c.area: c.area.tag_redraw()
         return {'FINISHED'}
 
-class MRS_OT_workflow_popup(bpy.types.Operator):
-    bl_idname='mrs.workflow_popup'
-    bl_label='Open optional popup / 小窓を開く'
-    bl_description='任意の補助小窓を表示します。Blender標準の小窓は操作やモード切替で閉じることがあります。サイドバーの工程は維持されます'
-    bl_options={'INTERNAL'}
-    kind: EnumProperty(items=[('EXTRACT','Extraction',''),('CLEANUP','Cleanup',''),('COLOR','Color','')])
-    def execute(self,c):
-        name={'EXTRACT':'MRS_PT_extraction_popup','CLEANUP':'MRS_PT_cleanup_popup','COLOR':'MRS_PT_provenance_popup'}[self.kind]
-        try: bpy.ops.wm.call_panel(name=name,keep_open=True)
-        except RuntimeError: self.report({'INFO'},'サイドバーで操作してください')
-        return {'FINISHED'}
-
 def draw_provenance(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
@@ -3183,14 +3151,6 @@ def draw_provenance(box,c):
     if step>0: row.operator('mrs.provenance_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').step=step-1
     if step<3: row.operator('mrs.provenance_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').step=step+1
     box.label(text=tr('Geometric estimate, not edit history','幾何差分による推定・編集履歴ではない'))
-
-class MRS_PT_provenance_popup(bpy.types.Panel):
-    bl_label='Color classification / 色分け'
-    bl_idname='MRS_PT_provenance_popup'
-    bl_space_type='VIEW_3D'; bl_region_type='HEADER'
-    bl_ui_units_x=17
-    def draw(self,c): draw_provenance(self.layout,c)
-
 
 # Local surface clone: fixed tangent charts for each stroke, source snapshot
 # frozen at Ctrl-click. No sculpt brush registration or global keymap.
@@ -3532,16 +3492,13 @@ class MRS_PT_panel(bpy.types.Panel):
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出を再表示' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
         if s.workflow_active:
-            l.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='EXTRACT'
             draw_extraction_workflow(l,c)
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取りを再表示' if s.cleanup_active else 'ゴミ取り（既存表面上）'),icon='MOD_BOOLEAN')
         if s.cleanup_active:
-            l.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='CLEANUP'
             draw_cleanup_workflow(l,c)
         box=section('provenance','Color classification','色分け')
         if box is not None:
-            box.operator('mrs.workflow_popup',text=tr('Open popup (optional)','小窓を開く（任意）'),icon='WINDOW').kind='COLOR'
             draw_provenance(box,c)
         box=section('orientation','Face orientation','面の表裏をそろえる')
         if box is not None:
@@ -3554,7 +3511,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・折り返しや内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_PT_extraction_popup,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_PT_cleanup_popup,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_workflow_popup,MRS_PT_provenance_popup,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
