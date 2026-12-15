@@ -1658,7 +1658,7 @@ def local_fill_selected_rims(objects):
         for e in edges:
             x,y=(v.index for v in e.verts)
             adj.setdefault(x,[]).append(y); adj.setdefault(y,[]).append(x)
-            lp=e.link_loops[0]
+            lp=next(iter(e.link_loops))
             directed.add((lp.vert.index,lp.link_loop_next.vert.index))
         if any(len(v)>2 for v in adj.values()): raise ValueError('分岐のない境界辺を選択してください')
         remaining=set(adj)
@@ -1866,13 +1866,14 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
         bm=bmesh.from_edit_mesh(target.data); bm.verts.ensure_lookup_table()
         inv=target.matrix_world.inverted()
         flip=target.matrix_world.to_3x3().determinant()<0
+        existing={i:bm.verts[k] for i,(ob,k) in enumerate(sources) if ob==target}
         mapping=[]; newverts=[]; newfaces=[]; newedges=[]
         # Reuse actual working-mesh rim vertices; other object rims are copied
         # by world coordinate. Separate measured objects cannot share indices.
         try:
             for i,p in enumerate(coords):
-                if i<len(sources) and sources[i][0]==target:
-                    mapping.append(bm.verts[sources[i][1]])
+                if i in existing:
+                    mapping.append(existing[i])
                 else:
                     v=bm.verts.new(inv@p); newverts.append(v); mapping.append(v)
             for f in faces:
@@ -3556,6 +3557,7 @@ class MRS_PT_panel(bpy.types.Panel):
             numeric_help(box,s,'bridge_smooth')
             row=box.row(); row.scale_y=1.3
             row.enabled=c.mode=='EDIT_MESH'
+            row.operator_context='INVOKE_DEFAULT'
             row.operator('mrs.bridge_seam',text=tr('Fill selected boundary','穴埋めを開始'))
             box.label(text=tr('Enter: apply / Esc: cancel','Enter：適用／Esc：中止'))
             box=bridge_panel.box()
