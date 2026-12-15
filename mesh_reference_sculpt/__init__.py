@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,8),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,9),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -43,7 +43,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
     show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
     workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
-    workflow_step: IntProperty(default=0,min=0,max=3,options={'SKIP_SAVE'},description="現在の抽出工程")
+    workflow_step: IntProperty(default=0,min=0,max=2,options={'SKIP_SAVE'},description="現在の抽出工程")
     extraction_rim_ref: PointerProperty(type=bpy.types.Object,description='画面から選んだ抽出用境界の基準メッシュ')
     extraction_rim_data: StringProperty(default='',description='画面から選択した閉じた穴の境界')
     extraction_region_target: PointerProperty(type=bpy.types.Object,description='現在の領域指定先作業メッシュ')
@@ -1212,7 +1212,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
                 if ob.data.attributes.get('mrs_distance_allowed'):
                     selected &= clip_read(ob.data,'mrs_distance_allowed',len(selected))
             if self.simple and not self.cleanup and ob.data.attributes.get('mrs_clip_allowed'):
-                raise ValueError('先にマスク反転・領域解除を実行してください')
+                raise ValueError('先にマスク反転を実行してください')
             bm.from_mesh(ob.data); bm.verts.index_update()
             # Keep every original face touching the expanded selection.
             allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if not self.cleanup and not self.simple and ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
@@ -2100,7 +2100,6 @@ class MRS_OT_extraction_region(bpy.types.Operator):
 WORKFLOW_STEPS=(
     ('Choose working mesh','メッシュ指定'),
     ('Region and fill','領域指定'),
-    ('Manual edit (optional)','手塗り（任意）'),
     ('Extract surface','面出し'),
 )
 
@@ -2159,7 +2158,7 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
                 except Exception as ex:
                     self.report({'ERROR'},str(ex)); return {'CANCELLED'}
             if s.workflow_step in (1,2) and (not s.projection_target or s.extraction_filled_target!=s.projection_target or extraction_region_ready(s)):
-                self.report({'WARNING'},'先にマスク反転・領域解除を実行してください'); return {'CANCELLED'}
+                self.report({'WARNING'},'先にマスク反転を実行してください'); return {'CANCELLED'}
             s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
         elif self.action=='RESET': s.workflow_step=0
         else: s.workflow_active=False
@@ -2211,34 +2210,28 @@ def draw_extraction_workflow(layout,c):
         row=body.row(); row.scale_y=1.3
         row.operator('mrs.extraction_region',text=tr('Build region','領域を指定')).action='BUILD'
         row=body.row(); row.scale_y=1.5; row.enabled=extraction_region_ready(s)
-        row.operator('mrs.extraction_region',text=tr('Invert mask and release','マスク反転・領域解除')).action='FILL'
-        body.operator('mrs.extraction_region',text=tr('Clear region only','領域だけ解除')).action='CLEAR'
+        row.operator('mrs.extraction_region',text=tr('Invert mask','マスク反転')).action='FILL'
         body.label(text=tr('No depth/normal filtering','裏面も対象'))
-    elif step==2:
-        body.label(text=tr('Native Sculpt Mask: add or erase if needed','標準マスクで手塗り'))
-        body.label(text=tr('Region released; mask retained','領域解除済み'))
+    else:
+        body.label(text=tr('Edit mask if needed','必要なら手塗りで調整'))
         if c.object!=s.projection_target or c.mode!='SCULPT':
             body.operator('mrs.extraction_activate',text=tr('Return to Sculpt','スカルプトに戻る'))
-        body.label(text=tr('Skip this step if no changes','不要なら次へ'))
-    else:
-        body.label(text=tr('Extract only current masked area','現在のマスク範囲を抽出'))
+        body.label(text=tr('Extract masked area','マスク部分を抽出'))
         row=body.row(); row.scale_y=1.5
         row.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
-        op=row.operator('mrs.extract_mask',text=tr('Extract surface','面出し')); op.masked=True; op.simple=True
+        op=row.operator('mrs.extract_mask',text=tr('Extract surface','面を生成')); op.masked=True; op.simple=True
         body.label(text=tr('New object; no automatic extra band','別メッシュとして出力'))
         body.label(text=tr('Clean unwanted faces in cleanup','余分な面はゴミ取りへ'))
     box.separator()
     row=box.row(align=True)
     back=row.row(align=True); back.enabled=step>0
     back.operator('mrs.workflow_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
-    if step<len(WORKFLOW_STEPS)-1:
+    if step==0:
         nxt=row.row(align=True)
-        if step==0:
-            ref,raw=extraction_setup_reference(s)
-            nxt.enabled=bool(ref and raw and s.projection_target and s.projection_target!=ref and s.projection_target.type=='MESH')
-        elif step==1: nxt.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
+        ref,raw=extraction_setup_reference(s)
+        nxt.enabled=bool(ref and raw and s.projection_target and s.projection_target!=ref and s.projection_target.type=='MESH')
         nxt.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
-    else: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
+    elif step==2: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
     box.operator('mrs.workflow_nav',text=tr('Return to first step','最初に戻る'),icon='LOOP_BACK').action='RESET'
 
 CLEANUP_STEPS=(
