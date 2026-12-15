@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,3),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -49,7 +49,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     extraction_region_source: PointerProperty(type=bpy.types.Object,description='領域生成時の基準メッシュ')
     extraction_filled_target: PointerProperty(type=bpy.types.Object,description='一括塗りを完了した作業メッシュ')
     extraction_region_signature: StringProperty(default='',description='領域生成時の輪郭・余白設定')
-    extraction_margin: FloatProperty(default=0,precision=4,description='穴の輪郭を局所平面へ投影した領域の余白。正で拡大、負で縮小。ワールド座標単位。変更後は領域を再生成。奥行きや面の向きは判定しない')
+    extraction_margin: FloatProperty(default=0,precision=4,description='輪郭から横に広げる幅だけを指定。正で拡大、負で縮小。ワールド座標単位。塗りつぶしは常に100%。奥行き・面の向きは判定しない')
     show_boundary: BoolProperty(default=False,description="共通の境界検出・カーブ・推定面を展開します")
     show_boundary_curve: BoolProperty(default=False,description="境界線を別カーブとして生成する設定を展開します")
     show_guide_mask: BoolProperty(default=False,description="推定面を基準とした距離マスクの設定を展開します")
@@ -1272,6 +1272,12 @@ class MRS_OT_extract_mask(bpy.types.Operator):
                 clip_attribute(ob.data,'.hide_vert','POINT',np.zeros(len(ob.data.vertices),dtype=bool))
                 clip_attribute(ob.data,'.hide_poly','FACE',np.zeros(len(ob.data.polygons),dtype=bool))
                 ob.data.update(); ob.update_tag()
+            if not self.cleanup:
+                # Show the extracted result, not the overlapping input mesh.
+                # Keep reference and original geometry unchanged.
+                for item in c.selected_objects: item.select_set(False)
+                newob.select_set(True); c.view_layer.objects.active=newob
+                ob.hide_set(True)
             self.report({'INFO'},f'抽出 / Extracted: {len(newmesh.polygons)} faces')
             return {'FINISHED'}
         except Exception as ex:
@@ -1280,7 +1286,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
             bm.free()
-            if sculpt and ob.mode=='OBJECT': bpy.ops.object.mode_set(mode='SCULPT')
+            if sculpt and ob.mode=='OBJECT' and c.object==ob: bpy.ops.object.mode_set(mode='SCULPT')
 
 class MRS_OT_orient_mask(bpy.types.Operator):
     bl_idname='mrs.orient_mask'
@@ -2039,68 +2045,115 @@ def extraction_faces_inside(mesh,allowed):
     inside=np.logical_or.reduceat(allowed[corners],starts) if len(starts) else np.zeros(0,dtype=bool)
     return inside,corners,starts
 
-def extraction_invert_region(c,ob,allowed):
-    # Enter with the working mesh in Object Mode. Scope Blender's native
-    # mask inversion using temporary sculpt visibility, then restore it.
+def extraction_full_footprint(ring,ob,margin):
+    # Independent from cleanup protection. Margin is ONLY the lateral width.
+    # Use a fixed-resolution conservative raster and no depth/normal filter.
+    origin=ring.mean(0)
+    _,singular,axes=np.linalg.svd(ring-origin,full_matrices=False)
+    if len(axes)<3 or singular[1]<max(1e-12,singular[0]*1e-9):
+        raise ValueError('輪郭の面積が小さすぎます')
+    poly=((ring-origin)@axes.T)[:,:2]
+    expand=max(0.,margin)
+    lo=poly.min(0)-expand; hi=poly.max(0)+expand
+    step=max(float(np.max(hi-lo))/1500,1e-9)
+    lo=lo-2*step; hi=hi+2*step
+    w,h=np.maximum(1,np.ceil((hi-lo)/step).astype(int)+1)
+    grid=np.zeros((h,w),dtype=bool)
+    pp=(poly-lo)/step; nxt=np.roll(pp,-1,axis=0)
+    for row in range(h):
+        yy=row+.5
+        crossing=(pp[:,1]>yy)!=(nxt[:,1]>yy)
+        a,b=pp[crossing],nxt[crossing]
+        cuts=np.sort(a[:,0]+(yy-a[:,1])*(b[:,0]-a[:,0])/(b[:,1]-a[:,1]))
+        for left,right in zip(cuts[::2],cuts[1::2]):
+            grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
+    # Include the rim even when a narrow strip is smaller than one grid cell.
+    for a,b in zip(pp,nxt):
+        n=max(1,int(np.ceil(np.max(np.abs(b-a))*2)))
+        pix=np.floor(a+(b-a)*np.linspace(0.,1.,n+1)[:,None]).astype(np.int32)
+        grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]=True
+    radius=int(np.ceil(abs(margin)/step))
+    radius=min(max(w,h)+1,radius)
+    # Signed margin; one conservative cell at zero/positive margin.
+    if margin>=0: radius+=1
+    if radius:
+        for axis in (0,1):
+            g=grid if axis==0 else grid.T
+            pad=np.pad(g,((radius,radius),(0,0)),constant_values=False)
+            cs=np.vstack([np.zeros((1,pad.shape[1]),dtype=np.int32),np.cumsum(pad,axis=0,dtype=np.int32)])
+            count=cs[2*radius+1:]-cs[:-(2*radius+1)]
+            g=count>0 if margin>=0 else count==2*radius+1
+            grid=g if axis==0 else g.T
     mesh=ob.data; n=len(mesh.vertices)
-    inside,corners,starts=extraction_faces_inside(mesh,allowed)
-    if not inside.any(): raise ValueError('領域に接する面がありません。領域範囲を調整してください')
-    counts=np.diff(np.append(starts,len(corners)))
-    visible=np.zeros(n,dtype=bool)
-    visible[corners[np.repeat(inside,counts)]]=True
+    coords=np.empty(n*3,dtype=np.float32); mesh.vertices.foreach_get('co',coords)
+    coords=coords.reshape(-1,3); m=np.asarray(ob.matrix_world,dtype=np.float64)
+    # Keep projected pixel coordinates for triangle intersection. No Z clipping.
+    uv=np.empty((n,2),dtype=np.float64)
+    for i in range(0,n,250000):
+        uv[i:i+250000]=(((coords[i:i+250000]@m[:3,:3].T+m[:3,3]-origin)@axes[:2].T)-lo)/step
+    del coords
+    allowed=np.zeros(n,dtype=bool)
+    for i in range(0,n,250000):
+        q=uv[i:i+250000]; ids=np.flatnonzero(np.all((q>=0)&(q<np.array([w,h])),axis=1))
+        pix=np.floor(q[ids]).astype(np.int32)
+        allowed[i+ids]=grid[pix[:,1],pix[:,0]]
+    # A thin region can cross a triangle without containing ANY of its vertices.
+    # Find such faces from projected triangle bounds, then verify overlap with
+    # filled grid cells using the triangle-vs-cell separating axes.
+    mesh.calc_loop_triangles()
+    tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices',tris); tris=tris.reshape(-1,3)
+    integral=np.zeros((h+1,w+1),dtype=np.int64)
+    integral[1:,1:]=np.cumsum(np.cumsum(grid,axis=0,dtype=np.int64),axis=1,dtype=np.int64)
+    rescue=np.zeros(n,dtype=bool)
+    for k in range(0,len(tris),100000):
+        t=tris[k:k+100000]; t=t[~np.any(allowed[t],axis=1)]
+        if not len(t): continue
+        q=uv[t]; low=q.min(axis=1); high=q.max(axis=1)
+        inside=(high[:,0]>=0)&(high[:,1]>=0)&(low[:,0]<w)&(low[:,1]<h)
+        t=t[inside]; q=q[inside]; low=low[inside]; high=high[inside]
+        if not len(t): continue
+        x0=np.floor(np.clip(low[:,0],0,w-1)).astype(np.int32)
+        y0=np.floor(np.clip(low[:,1],0,h-1)).astype(np.int32)
+        x1=np.floor(np.clip(high[:,0],0,w-1)).astype(np.int32)
+        y1=np.floor(np.clip(high[:,1],0,h-1)).astype(np.int32)
+        hit=integral[y1+1,x1+1]-integral[y0,x1+1]-integral[y1+1,x0]+integral[y0,x0]
+        for j in np.flatnonzero(hit>0):
+            tri=q[j]
+            axes2=np.roll(tri,-1,axis=0)-tri
+            axes2=np.column_stack((-axes2[:,1],axes2[:,0]))
+            pr=tri@axes2.T; lower=pr.min(0); upper=pr.max(0)
+            half=.5*np.abs(axes2).sum(1)
+            found=False
+            for yy in range(y0[j],y1[j]+1,32):
+                end=min(yy+32,y1[j]+1)
+                ry,rx=np.nonzero(grid[yy:end,x0[j]:x1[j]+1])
+                if not len(rx): continue
+                centers=np.column_stack((rx+x0[j]+.5,ry+yy+.5))
+                p=centers@axes2.T
+                if np.any(np.all((p+half>=lower-1e-9)&(p-half<=upper+1e-9),axis=1)):
+                    found=True; break
+            if found: rescue[t[j]]=True
+    allowed |= rescue
+    return allowed
+
+def extraction_invert_region(c,ob,allowed):
+    # Exactly the result of inverting an empty mask inside the region.
+    # Write the binary mask once, avoiding visibility/PBVH synchronization
+    # issues from temporary hidden faces and nested Sculpt mode changes.
+    mesh=ob.data
+    if not allowed.any(): raise ValueError('指定領域に作業メッシュの面がありません')
     mask=mesh.attributes.get('.sculpt_mask')
-    if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'): raise ValueError('マスク属性が不正です')
-    old_mask=None
-    if mask:
-        old_mask=np.empty(n,dtype=np.float32)
-        mask.data.foreach_get('value',old_mask)
-    visibility=[]
-    for domain,name,size in (('POINT','.hide_vert',n),('EDGE','.hide_edge',len(mesh.edges)),('FACE','.hide_poly',len(mesh.polygons))):
-        visibility.append((domain,name,clip_read(mesh,name,size) if mesh.attributes.get(name) else None))
-    ok=False
-    try:
-        if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
-        mask.data.foreach_set('value',np.zeros(n,dtype=np.float32))
-        edges=np.empty(len(mesh.edges)*2,dtype=np.int32)
-        mesh.edges.foreach_get('vertices',edges)
-        clip_attribute(mesh,'.hide_vert','POINT',~visible)
-        clip_attribute(mesh,'.hide_edge','EDGE',~np.all(visible[edges.reshape(-1,2)],axis=1))
-        clip_attribute(mesh,'.hide_poly','FACE',~inside)
-        mesh.update(); ob.update_tag()
-        bpy.ops.object.mode_set(mode='SCULPT')
-        window_region=next((r for r in c.area.regions if r.type=='WINDOW'),None) if c.area else None
-        if window_region is not None:
-            with c.temp_override(region=window_region):
-                result=bpy.ops.paint.mask_flood_fill(mode='INVERT')
-        else: result=bpy.ops.paint.mask_flood_fill(mode='INVERT')
-        if result!={'FINISHED'}: raise ValueError('標準マスク反転を実行できませんでした')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        mask=mesh.attributes.get('.sculpt_mask')
-        if not mask: raise ValueError('標準マスク反転の結果がありません')
-        values=np.empty(n,dtype=np.float32); mask.data.foreach_get('value',values)
-        # Native sculpt inversion may include vertices on hidden boundaries.
-        # Remove only outside-region values, never run another geometry test.
-        values[~allowed]=0
-        if not np.all(values[visible & allowed]>=.5):
-            raise ValueError('領域内のマスク反転が完了しませんでした。元のマスクを復元します')
-        mask.data.foreach_set('value',values)
-        ok=True
-    finally:
-        if ob.mode=='SCULPT': bpy.ops.object.mode_set(mode='OBJECT')
-        for domain,name,old in visibility:
-            if old is None:
-                attr=mesh.attributes.get(name)
-                if attr: mesh.attributes.remove(attr)
-            else: clip_attribute(mesh,name,domain,old)
-        if not ok:
-            mask=mesh.attributes.get('.sculpt_mask')
-            if old_mask is None:
-                if mask: mesh.attributes.remove(mask)
-            else:
-                if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
-                mask.data.foreach_set('value',old_mask)
-        mesh.update(); ob.update_tag()
-    return int(np.count_nonzero(values>=.5))
+    if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'):
+        raise ValueError('マスク属性が不正です')
+    if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+    values=allowed.astype(np.float32)
+    mask.data.foreach_set('value',values)
+    mesh.update(); ob.update_tag()
+    check=np.empty(len(values),dtype=np.float32); mask.data.foreach_get('value',check)
+    if not np.array_equal(check,values): raise ValueError('塗りつぶしの結果を確認できません')
+    return int(allowed.sum())
+
 
 def extraction_clear_region(s,ob):
     mesh=ob.data
@@ -2205,7 +2258,7 @@ def extraction_setup_reference(s):
 class MRS_OT_extraction_region(bpy.types.Operator):
     bl_idname='mrs.extraction_region'
     bl_label='Specify region and fill / 領域指定して塗りつぶし'
-    bl_description='選択済みの穴輪郭と領域範囲から、空のマスクを標準マスク反転で一括塗り。境界に接する面も塗り対象にし、範囲外の頂点マスクは解除します。既存マスクは置き換えます'
+    bl_description='領域範囲は横方向の余白のみ。指定領域内のマスクを強度100%で一括塗り（空マスク反転と同じ結果）。細い領域を横切る面も拾います。既存マスクは置き換えます'
     bl_options={'UNDO'}
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
@@ -2228,8 +2281,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
             if ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
             bpy.ops.object.mode_set(mode='OBJECT')
             # Compute the region once. No preview batch or separate build button.
-            allowed,coords=extraction_footprint(ring,ob,float(s.extraction_margin))
-            del coords
+            allowed=extraction_full_footprint(ring,ob,float(s.extraction_margin))
             if not allowed.any(): raise ValueError('指定領域に作業メッシュの頂点がありません')
             count=extraction_invert_region(c,ob,allowed)
             extraction_clear_region(s,ob)
@@ -2272,7 +2324,7 @@ def draw_extraction_workflow(box,c):
     mesh_field(box,s,'projection_target',tr('Working mesh','作業メッシュ選択'))
     box.separator()
     box.prop(s,'extraction_margin',text=tr('Region margin','領域範囲'))
-    if s.show_numeric_help and ja: box.label(text='正＝拡大／負＝縮小（実距離）')
+    if s.show_numeric_help and ja: box.label(text='横幅のみ・塗りつぶし100%')
     ob=s.projection_target
     row=box.row(); row.scale_y=1.4
     row.enabled=bool(ref and raw and ob and ob!=ref and ob.type=='MESH')
@@ -3585,7 +3637,7 @@ def draw_clone_tools(box,c):
     box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
-    bl_label='Mesh Reference Sculpt v0.34.2'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
+    bl_label='Mesh Reference Sculpt v0.34.3'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
