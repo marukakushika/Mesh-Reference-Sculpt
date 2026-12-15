@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,7),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,8),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1181,7 +1181,7 @@ class MRS_OT_review_mask(bpy.types.Operator):
 
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
-    bl_description="指定したマスク側を別オブジェクトとして出力します。元の形状は保持します。抽出では輪郭帯を追加し、ゴミ取りでは追加しません。"
+    bl_description="マスク面を別オブジェクトとして出力。通常の面出しは全頂点がマスクされた面のみ。ゴミ取りはマスクに触れる面を保持します。元の形状は保持します。"
     bl_label='Extract mesh with outline band'
     bl_options={'REGISTER','UNDO'}
     masked: BoolProperty(default=False)
@@ -1212,11 +1212,12 @@ class MRS_OT_extract_mask(bpy.types.Operator):
                 if ob.data.attributes.get('mrs_distance_allowed'):
                     selected &= clip_read(ob.data,'mrs_distance_allowed',len(selected))
             if self.simple and not self.cleanup and ob.data.attributes.get('mrs_clip_allowed'):
-                raise ValueError('先に全部塗る・領域を自動解除を実行してください')
+                raise ValueError('先にマスク反転・領域解除を実行してください')
             bm.from_mesh(ob.data); bm.verts.index_update()
             # Keep every original face touching the expanded selection.
             allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if not self.cleanup and not self.simple and ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
-            remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
+            test=all if self.simple and not self.cleanup else any
+            remove=[f for f in bm.faces if not test(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
             if remove: bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
             if not bm.faces: raise ValueError('保護されていない面がありません')
@@ -1864,6 +1865,79 @@ def extraction_footprint(ring,ob,margin):
         allowed[i+ids]=grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]
     return allowed,coords
 
+def extraction_faces_inside(mesh,allowed):
+    # Match the original restricted paint/extract workflow: only fully
+    # masked original faces are extracted, not the neighboring face band.
+    starts=np.empty(len(mesh.polygons),dtype=np.int32)
+    corners=np.empty(len(mesh.loops),dtype=np.int32)
+    mesh.polygons.foreach_get('loop_start',starts)
+    mesh.loops.foreach_get('vertex_index',corners)
+    inside=np.logical_and.reduceat(allowed[corners],starts) if len(starts) else np.zeros(0,dtype=bool)
+    return inside,corners,starts
+
+def extraction_invert_region(c,ob,allowed):
+    # Enter with the working mesh in Object Mode. Scope Blender's native
+    # mask inversion using temporary sculpt visibility, then restore it.
+    mesh=ob.data; n=len(mesh.vertices)
+    inside,corners,starts=extraction_faces_inside(mesh,allowed)
+    if not inside.any(): raise ValueError('領域内に完全に含まれる面がありません。輪郭余白を調整してください')
+    counts=np.diff(np.append(starts,len(corners)))
+    visible=np.zeros(n,dtype=bool)
+    visible[corners[np.repeat(inside,counts)]]=True
+    mask=mesh.attributes.get('.sculpt_mask')
+    if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'): raise ValueError('マスク属性が不正です')
+    old_mask=None
+    if mask:
+        old_mask=np.empty(n,dtype=np.float32)
+        mask.data.foreach_get('value',old_mask)
+    visibility=[]
+    for domain,name,size in (('POINT','.hide_vert',n),('EDGE','.hide_edge',len(mesh.edges)),('FACE','.hide_poly',len(mesh.polygons))):
+        visibility.append((domain,name,clip_read(mesh,name,size) if mesh.attributes.get(name) else None))
+    ok=False
+    try:
+        if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+        mask.data.foreach_set('value',np.zeros(n,dtype=np.float32))
+        edges=np.empty(len(mesh.edges)*2,dtype=np.int32)
+        mesh.edges.foreach_get('vertices',edges)
+        clip_attribute(mesh,'.hide_vert','POINT',~visible)
+        clip_attribute(mesh,'.hide_edge','EDGE',~np.all(visible[edges.reshape(-1,2)],axis=1))
+        clip_attribute(mesh,'.hide_poly','FACE',~inside)
+        mesh.update(); ob.update_tag()
+        bpy.ops.object.mode_set(mode='SCULPT')
+        window_region=next((r for r in c.area.regions if r.type=='WINDOW'),None) if c.area else None
+        if window_region is not None:
+            with c.temp_override(region=window_region):
+                result=bpy.ops.paint.mask_flood_fill(mode='INVERT')
+        else: result=bpy.ops.paint.mask_flood_fill(mode='INVERT')
+        if result!={'FINISHED'}: raise ValueError('標準マスク反転を実行できませんでした')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        mask=mesh.attributes.get('.sculpt_mask')
+        if not mask: raise ValueError('標準マスク反転の結果がありません')
+        values=np.empty(n,dtype=np.float32); mask.data.foreach_get('value',values)
+        # Native sculpt inversion may include vertices on hidden boundaries.
+        # Remove only outside-region values, never run another geometry test.
+        values[~allowed]=0
+        if not np.all(values[visible]>=.5):
+            raise ValueError('領域内のマスク反転が完了しませんでした。元のマスクを復元します')
+        mask.data.foreach_set('value',values)
+        ok=True
+    finally:
+        if ob.mode=='SCULPT': bpy.ops.object.mode_set(mode='OBJECT')
+        for domain,name,old in visibility:
+            if old is None:
+                attr=mesh.attributes.get(name)
+                if attr: mesh.attributes.remove(attr)
+            else: clip_attribute(mesh,name,domain,old)
+        if not ok:
+            mask=mesh.attributes.get('.sculpt_mask')
+            if old_mask is None:
+                if mask: mesh.attributes.remove(mask)
+            else:
+                if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
+                mask.data.foreach_set('value',old_mask)
+        mesh.update(); ob.update_tag()
+    return int(np.count_nonzero(values>=.5))
+
 def extraction_clear_region(s,ob):
     mesh=ob.data
     if mesh.attributes.get('mrs_backup.hide_vert') or mesh.attributes.get('mrs_backup.hide_poly'): clip_restore(ob)
@@ -1960,9 +2034,9 @@ class MRS_OT_extraction_activate(bpy.types.Operator):
 class MRS_OT_extraction_region(bpy.types.Operator):
     bl_idname='mrs.extraction_region'
     bl_label='Build / fill extraction region'
-    bl_description='穴輪郭に沿う投影領域を指定し、全部を標準スカルプトマスクへ変換して領域指定を解除する。距離・法線・表裏による面選別はしない'
+    bl_description='輪郭から領域を指定し、標準スカルプトのマスク反転で空のマスクを一括塗りします。反転後は領域制限を自動解除。距離・法線による面選別なし'
     bl_options={'REGISTER','UNDO'}
-    action: EnumProperty(items=[('BUILD','Build','輪郭から領域を生成'),('FILL','Fill','指定領域を全部塗り領域解除'),('CLEAR','Clear','領域指定だけ解除')])
+    action: EnumProperty(items=[('BUILD','Build','輪郭から領域を生成'),('FILL','Invert mask','標準マスク反転で一括塗り・領域解除'),('CLEAR','Clear','領域指定だけ解除')])
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
         if not ob or ob.type!='MESH' or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
@@ -1982,7 +2056,11 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                 # Only one cached preview; no KD tree, no per-stroke work.
                 mesh.calc_loop_triangles()
                 tri=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32); mesh.loop_triangles.foreach_get('vertices',tri)
-                tri=tri.reshape(-1,3); tri=tri[np.any(allowed[tri],axis=1)]
+                inside,_,_=extraction_faces_inside(mesh,allowed)
+                if not inside.any(): raise ValueError('領域内に完全に含まれる面がありません。輪郭余白を調整してください')
+                parents=np.empty(len(mesh.loop_triangles),dtype=np.int32)
+                mesh.loop_triangles.foreach_get('polygon_index',parents)
+                tri=tri.reshape(-1,3)[inside[parents]]
                 shader=gpu.shader.from_builtin('UNIFORM_COLOR')
                 batch=None
                 if len(tri):
@@ -2005,14 +2083,11 @@ class MRS_OT_extraction_region(bpy.types.Operator):
                 if not extraction_region_ready(s): raise ValueError('先に領域を生成してください（設定変更時は再生成）')
                 allowed=clip_read(mesh,'mrs_clip_allowed',len(mesh.vertices))
                 if not allowed.any(): raise ValueError('指定領域が空です')
-                mask=mesh.attributes.get('.sculpt_mask')
-                if mask and (mask.domain!='POINT' or mask.data_type!='FLOAT'): raise ValueError('マスク属性が不正です')
-                if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
-                mask.data.foreach_set('value',allowed.astype(np.float32))
+                count=extraction_invert_region(c,ob,allowed)
                 extraction_clear_region(s,ob)
                 s.extraction_filled_target=ob
                 s.workflow_step=2
-                self.report({'INFO'},'指定領域を全塗り・領域指定を解除しました')
+                self.report({'INFO'},f'マスク反転・領域解除: {count} 頂点')
             else: extraction_clear_region(s,ob)
             mesh.update(); ob.update_tag()
             return {'FINISHED'}
@@ -2084,7 +2159,7 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
                 except Exception as ex:
                     self.report({'ERROR'},str(ex)); return {'CANCELLED'}
             if s.workflow_step in (1,2) and (not s.projection_target or s.extraction_filled_target!=s.projection_target or extraction_region_ready(s)):
-                self.report({'WARNING'},'先に全部塗る・領域を自動解除を実行してください'); return {'CANCELLED'}
+                self.report({'WARNING'},'先にマスク反転・領域解除を実行してください'); return {'CANCELLED'}
             s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
         elif self.action=='RESET': s.workflow_step=0
         else: s.workflow_active=False
@@ -2136,7 +2211,7 @@ def draw_extraction_workflow(layout,c):
         row=body.row(); row.scale_y=1.3
         row.operator('mrs.extraction_region',text=tr('Build region','領域を指定')).action='BUILD'
         row=body.row(); row.scale_y=1.5; row.enabled=extraction_region_ready(s)
-        row.operator('mrs.extraction_region',text=tr('Fill all and release region','一括塗り・領域解除')).action='FILL'
+        row.operator('mrs.extraction_region',text=tr('Invert mask and release','マスク反転・領域解除')).action='FILL'
         body.operator('mrs.extraction_region',text=tr('Clear region only','領域だけ解除')).action='CLEAR'
         body.label(text=tr('No depth/normal filtering','裏面も対象'))
     elif step==2:
