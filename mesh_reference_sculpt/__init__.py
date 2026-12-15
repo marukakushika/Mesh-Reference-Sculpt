@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1181,8 +1181,8 @@ class MRS_OT_review_mask(bpy.types.Operator):
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
     bl_description="マスクに接する元の面を別オブジェクトとして出力。頂点が1つでもマスク内なら面を保持し、境界の細い三角面の取りこぼしを抑えます。元の形状は保持します。"
-    bl_label='Extract mesh with outline band'
-    bl_options={'REGISTER','UNDO'}
+    bl_label='Extract masked faces / 面取り出し'
+    bl_options={'UNDO'}
     masked: BoolProperty(default=False)
     cleanup: BoolProperty(default=False)
     simple: BoolProperty(default=False,description='現在のマスクだけを抽出。自動輪郭帯・距離条件なし')
@@ -2162,7 +2162,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
     bl_idname='mrs.extraction_region'
     bl_label='Specify region and fill / 領域指定して塗りつぶし'
     bl_description='選択済みの穴輪郭と領域範囲から、空のマスクを標準マスク反転で一括塗り。境界に接する面も塗り対象にし、範囲外の頂点マスクは解除します。既存マスクは置き換えます'
-    bl_options={'REGISTER','UNDO'}
+    bl_options={'UNDO'}
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
         ref,raw=extraction_setup_reference(s)
@@ -3523,7 +3523,7 @@ def draw_clone_tools(box,c):
     box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
-    bl_label='Mesh Reference Sculpt'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
+    bl_label='Mesh Reference Sculpt v0.34.1'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
         l.prop(s,'language',expand=True)
