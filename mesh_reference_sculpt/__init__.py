@@ -1786,12 +1786,26 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
             mapping=[bm.verts[i] for i in self.fill_ids]
             inv=self.a.matrix_world.inverted()
             for p in self.coords[len(mapping):]: mapping.append(bm.verts.new(inv@p))
-            tag=bm.faces.layers.int.get('mrs_bridge_patch') or bm.faces.layers.int.new('mrs_bridge_patch')
+            tag=bm.faces.layers.int.new('mrs_new_patch_tmp')
             flip=self.a.matrix_world.to_3x3().determinant()<0
             for f in self.faces:
                 face=bm.faces.new([mapping[i] for i in (tuple(reversed(f)) if flip else f)])
                 face[tag]=1
             bm.normal_update(); bm.to_mesh(mesh); mesh.update()
+            marker=mesh.attributes.get('mrs_new_patch_tmp')
+            if not marker or marker.domain!='FACE': raise ValueError('追加面の識別情報を作成できません')
+            created=np.empty(len(mesh.polygons),dtype=np.int32)
+            marker.data.foreach_get('value',created)
+            if int(np.count_nonzero(created))!=len(self.faces): raise ValueError('追加面の識別情報が一致しません')
+            mesh.attributes.remove(marker)
+            attr=mesh.attributes.get('mrs_bridge_patch')
+            if attr and (attr.domain!='FACE' or attr.data_type!='BOOLEAN'):
+                attr.name='mrs_bridge_patch_legacy'; attr=None
+            if not attr: attr=mesh.attributes.new('mrs_bridge_patch','BOOLEAN','FACE')
+            vals=np.zeros(len(mesh.polygons),dtype=bool); attr.data.foreach_get('value',vals)
+            vals |= created!=0
+            attr.data.foreach_set('value',vals)
+            mesh.update()
             out=bpy.data.objects.new(self.a.name+'_Filled',mesh)
             c.collection.objects.link(out); out.matrix_world=self.a.matrix_world.copy()
             out['mrs_bridge_faces']=len(self.faces)
@@ -3523,6 +3537,7 @@ class MRS_PT_panel(bpy.types.Panel):
             numeric_help(box,s,'bridge_spacing')
             row=box.row(); row.scale_y=1.3; row.enabled=bool(ref and raw)
             row.operator('mrs.bridge_seam',text=tr('Fill hole preview','穴埋めプレビュー')).kind='FILL'
+            box.label(text=tr('Enter: confirm / Esc: cancel','Enter：確定／Esc：中止'))
             box=bridge_panel.box()
             box.label(text=tr('Join two meshes','2メッシュの接合'),icon='MOD_BOOLEAN')
             mesh_field(box,s,'bridge_b',tr('Partner mesh','接合相手メッシュ'))
@@ -3533,6 +3548,7 @@ class MRS_PT_panel(bpy.types.Panel):
             ui_lines(box,tr('Click the blue partner rim','青い相手輪郭をクリック'),tr('Enter: confirm / Esc: cancel','Enter：確定／Esc：中止'))
             box=bridge_panel.box()
             box.label(text=tr('Point patch','点打ちパッチ'),icon='MESH_DATA')
+            box.label(text=tr('Uses mesh spacing above','上のメッシュ間隔を使用'))
             box.operator('mrs.bridge',text=tr('Start picking points','点を打つ'))
             ui_lines(box,tr('Pick 3+ points in order','外周順に3点以上'),tr('Enter: create surface','Enter：面を作成'))
         box=section('clone','Surface clone stamp','形状コピースタンプ')
