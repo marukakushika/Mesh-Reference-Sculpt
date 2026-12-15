@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,4),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -11,21 +11,21 @@ from gpu_extras.batch import batch_for_shader
 class MRSSettings(bpy.types.PropertyGroup):
 
     provenance_step: IntProperty(default=0,min=0,max=3,description='色分けの作業工程。比較と統合出力を切り替える')
-    compare_pair: EnumProperty(items=[('A','ZEISS（A → A修正後）','ZEISS原本と作業中のZEISSを比較'),('B','CT（B → B修正後）','CT原本と作業中のCTを比較')],default='A',description='比較する原本と作業メッシュの組み合わせ')
+    compare_pair: EnumProperty(items=[('A','基準メッシュ（A → A修正後）','基準メッシュの原本と修正後を比較'),('B','作業メッシュ（B → B修正後）','作業メッシュの原本と修正後を比較')],default='A',description='比較する原本と作業メッシュの組み合わせ')
     compare_display: PointerProperty(type=bpy.types.Object,description='現在比較色を表示している作業メッシュ')
     compare_old_color_type: StringProperty(default='MATERIAL',options={'SKIP_SAVE'})
     compare_old_orientation: BoolProperty(default=False,options={'SKIP_SAVE'})
     show_provenance: BoolProperty(default=False,description='修正前後の4メッシュを比較して由来を色分けする')
-    provenance_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='A: ZEISS修正前の原本')
-    provenance_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='B: CT修正前の原本')
-    provenance_ap: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="A': ZEISS穴埋め・形状修正後")
-    provenance_bp: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="B': CT抽出・形状修正後")
+    provenance_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='A: 基準メッシュ修正前の原本')
+    provenance_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='B: 作業メッシュ修正前の原本')
+    provenance_ap: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="A': 基準メッシュ穴埋め・形状修正後")
+    provenance_bp: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="B': 作業メッシュ抽出・形状修正後")
     provenance_final: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description='任意：接合済み最終メッシュ。指定時はその形状をコピーして色分けする。未指定時は修正後2メッシュを一つのオブジェクトにまとめる')
     provenance_output: PointerProperty(type=bpy.types.Object,description='直前に生成した色分け済みメッシュ')
-    provenance_color_a: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.18,.50,.8),description='ZEISS原本と幾何形状が一致する面の色')
-    provenance_color_b: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.44,.31,.68),description='CT原本と幾何形状が一致する面の色')
-    provenance_color_ap: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.9,.55,.14),description='ZEISS修正後に追加・変形されたと推定する面の色')
-    provenance_color_bp: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.83,.25,.40),description='CT修正後に追加・変形されたと推定する面の色')
+    provenance_color_a: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.18,.50,.8),description='基準メッシュの原本と幾何形状が一致する面の色')
+    provenance_color_b: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.44,.31,.68),description='作業メッシュの原本と幾何形状が一致する面の色')
+    provenance_color_ap: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.9,.55,.14),description='基準メッシュ修正後に追加・変形されたと推定する面の色')
+    provenance_color_bp: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.83,.25,.40),description='作業メッシュ修正後に追加・変形されたと推定する面の色')
     provenance_color_unknown: FloatVectorProperty(size=3,subtype='COLOR',min=0,max=1,default=(.45,.45,.45),description='修正後2メッシュのどちらにも対応しない面、または由来が曖昧な面の色')
     provenance_tolerance: FloatProperty(default=.05,min=.000001,precision=5,description="修正前の三角面までの最大距離。大きくすると小さな形状差を一致扱いにし、小さくすると微差も検出。変更後は再計算・再出力。単位：ワールド座標単位（mm固定ではない）")
     provenance_match: FloatProperty(default=.1,min=.000001,precision=5,description="最終統合面をA'またはB'に対応させる最大距離。大きいほど離れた面も対応し、小さいほど不明が増えやすい。変更後は再出力。単位：ワールド座標単位（mm固定ではない）")
@@ -46,9 +46,9 @@ class MRSSettings(bpy.types.PropertyGroup):
     workflow_step: IntProperty(default=0,min=0,max=3,options={'SKIP_SAVE'},description="現在の抽出工程")
     extraction_rim_ref: PointerProperty(type=bpy.types.Object,description='画面から選んだ抽出用境界の基準メッシュ')
     extraction_rim_data: StringProperty(default='',description='画面から選択した閉じた穴の境界')
-    extraction_region_target: PointerProperty(type=bpy.types.Object,description='現在の領域指定先CT')
-    extraction_region_source: PointerProperty(type=bpy.types.Object,description='領域生成時の基準ZEISS')
-    extraction_filled_target: PointerProperty(type=bpy.types.Object,description='一括塗りを完了した作業CT')
+    extraction_region_target: PointerProperty(type=bpy.types.Object,description='現在の領域指定先作業メッシュ')
+    extraction_region_source: PointerProperty(type=bpy.types.Object,description='領域生成時の基準メッシュ')
+    extraction_filled_target: PointerProperty(type=bpy.types.Object,description='一括塗りを完了した作業メッシュ')
     extraction_region_signature: StringProperty(default='',description='領域生成時の輪郭・余白設定')
     extraction_margin: FloatProperty(default=0,precision=4,description='穴の輪郭を局所平面へ投影した領域の余白。正で拡大、負で縮小。ワールド座標単位。変更後は領域を再生成。奥行きや面の向きは判定しない')
     show_boundary: BoolProperty(default=False,description="共通の境界検出・カーブ・推定面を展開します")
@@ -59,14 +59,14 @@ class MRSSettings(bpy.types.PropertyGroup):
     boundary_curve_scope: EnumProperty(items=[('ALL','All / 全穴',''),('ONE','Registered / 登録した穴','')],default='ALL',description="全ての閉じた穴、または登録した1穴をカーブにします")
     cleanup_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ取りワークフローの表示状態")
     cleanup_step: IntProperty(default=0,min=0,max=4,options={'SKIP_SAVE'},description="現在のゴミ取り工程")
-    cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="重複を判定する基準ZEISS。形状は変更しません")
-    cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ゴミ取りを行う抽出済みCT。別オブジェクトを出力します")
+    cleanup_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="重複を判定する基準メッシュ。形状は変更しません")
+    cleanup_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ゴミ取りを行う抽出済み作業メッシュ。別オブジェクトを出力します")
     cleanup_ready: BoolProperty(default=False,options={'SKIP_SAVE'},description="ゴミ判定の完了状態")
     cleanup_ready_target: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'},description="判定済みの作業対象")
     cleanup_ready_source: PointerProperty(type=bpy.types.Object,options={'SKIP_SAVE'},description="判定時の基準")
     show_guide: BoolProperty(default=False,description="半透明の推定面ガイドと生成設定を展開します")
-    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH' and not obj.get('mrs_surface_guide'),update=lambda self,context:boundary_source_changed(self,context),description="境界を検出する基準ZEISS。変更時は個別穴の登録を解除します")
-    guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="推定面を見ながら修正するCT。距離マスクの対象です")
+    guide_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH' and not obj.get('mrs_surface_guide'),update=lambda self,context:boundary_source_changed(self,context),description="境界を検出する基準メッシュ。変更時は個別穴の登録を解除します")
+    guide_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="推定面を見ながら修正する作業メッシュ。距離マスクの対象です")
     guide_object: PointerProperty(type=bpy.types.Object,description="現在の推定表面ガイド")
     guide_boundary_data: StringProperty(default='',description="登録した穴の境界情報")
     guide_dirty: BoolProperty(default=True,description="推定面の再生成が必要かどうか")
@@ -74,12 +74,12 @@ class MRSSettings(bpy.types.PropertyGroup):
     guide_resolution: IntProperty(default=32,min=4,max=100,update=lambda self,context:setattr(self,'guide_dirty',True),description="穴の長辺方向の分割数の目安。増やすと細かな三角面と負荷が増える。実測精度は上がらない。推定面を再生成")
     guide_visible: BoolProperty(default=True,description="推定面の半透明オーバーレイを表示・非表示にします")
     guide_color: FloatVectorProperty(subtype='COLOR',size=3,min=0,max=1,default=(.12,.85,.65),description="推定面ガイドの単色表示。信頼度ではありません")
-    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR',description="不透明度（0〜1、1で不透明）。大きいほど濃く、小さいほどCTが透ける。即時反映、形状・判定に影響なし")
-    guide_xray: BoolProperty(default=True,description="CTの奥にある推定面も透過表示します")
+    guide_alpha: FloatProperty(default=.35,min=.02,max=1,subtype='FACTOR',description="不透明度（0〜1、1で不透明）。大きいほど濃く、小さいほど作業メッシュが透ける。即時反映、形状・判定に影響なし")
+    guide_xray: BoolProperty(default=True,description="作業メッシュの奥にある推定面も透過表示します")
     guide_wire: BoolProperty(default=False,description="推定面の三角形の辺を追加表示します")
-    guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR',description="近傍・外側・内側のどのCT頂点を保護するか指定します")
+    guide_mask_mode: EnumProperty(items=[('NEAR','Near / 近傍','Protect points within tolerance'),('OUTER','Outside / 外側','Protect points beyond tolerance on normal side'),('INNER','Inside / 内側','Protect points beyond tolerance on opposite side')],default='NEAR',description="近傍・外側・内側のどの作業メッシュの頂点を保護するか指定します")
     guide_tolerance: FloatProperty(default=.15,min=0,precision=4,description="推定面から投影軸に沿う許容距離。大きくすると近傍モードの保護帯が広がり、内外モードの保護開始位置は遠くなる。探索距離以下に設定しマスク再生成。単位：ワールド座標単位（mm固定ではない）")
-    guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面を探す片側の最大距離。大きいほど遠いCTも対応するが裏面を巻き込みやすい。マスク再生成。単位：ワールド座標単位（mm固定ではない）")
+    guide_reach: FloatProperty(default=2.,min=.000001,precision=4,description="推定面を探す片側の最大距離。大きいほど遠い作業メッシュも対応するが裏面を巻き込みやすい。マスク再生成。単位：ワールド座標単位（mm固定ではない）")
     guide_flip: BoolProperty(default=False,description="推定面の内側・外側の判定方向を反転します")
     guide_keep_mask: BoolProperty(default=False,description="ONなら既存マスクに追加。OFFなら対応範囲内を更新。範囲外は維持")
     orient_scope: EnumProperty(items=[('FULL','マスク内のみ / Full','全頂点がマスクされた面のみ'),('TOUCH','マスクに接する面も / Touch','1頂点でもマスクされた面を含む。マスク端の反転漏れ対策')],default='TOUCH',description='対象面の選択条件。マスク値0.5以上の頂点を含む面、または全頂点がマスクされた面を対象にします')
@@ -87,29 +87,29 @@ class MRSSettings(bpy.types.PropertyGroup):
     show_debris: BoolProperty(default=False,description="連結成分のゴミ取り設定を展開します")
     projection_side: EnumProperty(items=[('AUTO','Auto',''),('INNER','Inner',''),('OUTER','Outer','')],default='AUTO',description="投影対象の面の側を選択します")
     extract_overlap_steps: IntProperty(default=3,min=0,max=100,description="マスク境界の両側に追加する隣接頂点段数。増やすと接合用重なり増。0で追加なし。穴境界限定モードの抽出時は追加しない。輪郭確認・抽出を再実行")
-    hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="ZEISSの穴境界点から近いCT三角面を探す最大距離。増やすとズレた面にも対応するが別の面を拾いやすい。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
-    hole_depth: FloatProperty(default=2,min=0,precision=4,description="ZEISS境界点とCT対応面の距離上限。増やすと遠い対応を許容。境界対応距離と両方有効なら小さい方が実質上限。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
-    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="ZEISS開口境界からの保護距離。大きいほど境界付近のCTを残す。0でも境界そのものは保護。ゴミ判定を再実行。単位：ワールド座標単位（mm固定ではない）")
-    cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description="ONは強く逆向きの法線を持つCTを保護。OFFは向きに関係なく判定します。内壁の誤除去に注意",default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
+    hole_match: FloatProperty(default=.5,min=.000001,precision=4,description="基準メッシュの穴境界点から近い作業メッシュの三角面を探す最大距離。増やすとズレた面にも対応するが別の面を拾いやすい。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    hole_depth: FloatProperty(default=2,min=0,precision=4,description="基準メッシュ境界点と作業メッシュの対応面の距離上限。増やすと遠い対応を許容。境界対応距離と両方有効なら小さい方が実質上限。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    purge_boundary: FloatProperty(default=.15,min=0,precision=4,description="基準メッシュ開口境界からの保護距離。大きいほど境界付近の作業メッシュを残す。0でも境界そのものは保護。ゴミ判定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    cleanup_protect_normals: BoolProperty(name='Protect opposite-facing walls',description="ONは強く逆向きの法線を持つ作業メッシュを保護。OFFは向きに関係なく判定します。内壁の誤除去に注意",default=True,update=lambda self,context:setattr(self,'cleanup_ready',False))
     hole_limit_margin: BoolProperty(default=True,description="境界に沿う余白を有効にします")
     hole_limit_depth: BoolProperty(default=True,description="境界対応の奥行き制限を有効にします")
     limit_depth: BoolProperty(default=True,description="奥行き制限を有効にします")
     max_depth: FloatProperty(default=5,min=0,precision=4,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
     limit_lateral: BoolProperty(default=True,description="横方向の距離制限を有効にします")
     max_lateral: FloatProperty(default=5,min=0,precision=4,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
-    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description="CT頂点からZEISS三角面までの最大距離。増やすと投影マスクが増え、反転後の残す候補は減る。投影からやり直す。単位：ワールド座標単位（mm固定ではない）")
+    overlap_distance: FloatProperty(default=.5,min=.000001,precision=4,description="作業メッシュの頂点から基準メッシュ三角面までの最大距離。増やすと投影マスクが増え、反転後の残す候補は減る。投影からやり直す。単位：ワールド座標単位（mm固定ではない）")
     base_mask_steps: IntProperty(default=3,min=1,max=100,description="標準マスクの拡大・縮小の繰り返し回数。増やすと一度に広く変化。実距離ではなくメッシュ密度依存。次の操作に反映")
     show_mask_region: BoolProperty(default=True,description="マスク範囲の表示")
     boundary_width: FloatProperty(default=.05,min=.000001,description="新規境界カーブの半径（直径は2倍）。増やすと太くなる。カーブを再生成。生成済みカーブの太さは別欄で即時調整。単位：ワールド座標単位（mm固定ではない）")
     projection_search: FloatProperty(name='Search distance',default=2.0,min=.000001,soft_max=20,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
     projection_margin_world: FloatProperty(name='Surface margin',default=0.0,soft_min=-5,soft_max=5,description="旧クリッピングの投影輪郭の余白。正で拡大、負で縮小、0で余白なし。次の実行に反映。単位：ワールド座標単位（mm固定ではない）")
     projection_depth: FloatProperty(name='Depth tolerance',default=.05,min=.000001,soft_max=2,precision=5,description="旧設定。現在の処理では参照されず、数値を変えても結果に影響しない")
-    projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の基準ZEISS。選択範囲をCTへ投影します")
-    projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の作業CT。アクティブにして使用します")
-    bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="ZEISS側の接合境界が登録されたメッシュ")
-    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="CT側の接合境界が登録されたメッシュ")
-    bridge_a_data: StringProperty(default='',description="ZEISS側の登録境界情報")
-    bridge_b_data: StringProperty(default='',description="CT側の登録境界情報")
+    projection_source: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の基準メッシュ。選択範囲を作業メッシュへ投影します")
+    projection_target: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="面抽出の作業メッシュ。アクティブにして使用します")
+    bridge_a: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="基準メッシュ側の接合境界が登録されたメッシュ")
+    bridge_b: PointerProperty(type=bpy.types.Object,poll=lambda self,obj: obj.type=='MESH',description="作業メッシュ側の接合境界が登録されたメッシュ")
+    bridge_a_data: StringProperty(default='',description="基準メッシュ側の登録境界情報")
+    bridge_b_data: StringProperty(default='',description="作業メッシュ側の登録境界情報")
     bridge_smooth: IntProperty(default=0,min=0,max=10,description="0は直接接合。1以上で接合部を分割し追加頂点だけ平滑化。増やすほど滑らかになりやすい。元境界頂点は固定。次のプレビューに反映")
     bridge_spacing: FloatProperty(default=.5,min=.00001,soft_max=10,precision=4,description="点打ちパッチの分割間隔の目安。小さいと面数増、大きいと粗くなる。分割上限あり。次のプレビューに反映。単位：ワールド座標単位（mm固定ではない）")
     debris_faces: IntProperty(name='Maximum faces',default=100,min=0,description="旧連結成分除去の最大面数（枚）。大きいほど大きな小片も候補。面積条件が有効なら両方を満たす必要あり。次の判定に反映")
@@ -117,7 +117,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     debris_all: BoolProperty(name='Keep largest component only',default=False,description="最大の連結成分以外をゴミとする")
 
     language: EnumProperty(name='Language / 言語',items=[('JA','日本語',''),('EN','English','')],default='JA',description="パネルの表示言語")
-    hole_margin: FloatProperty(name='Boundary margin (world units)',default=0,min=0,max=500,precision=4,description="対応するCT境界からCTの辺に沿って広げる距離。増やすと連結探索起点が広がる。0で余白なし。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
+    hole_margin: FloatProperty(name='Boundary margin (world units)',default=0,min=0,max=500,precision=4,description="対応する作業メッシュの境界から作業メッシュの辺に沿って広げる距離。増やすと連結探索起点が広がる。0で余白なし。境界限定を再実行。単位：ワールド座標単位（mm固定ではない）")
 
 projection_preview={}
 def boundary_source_changed(s,c):
@@ -607,7 +607,7 @@ class MRS_OT_boundary_curve_manage(bpy.types.Operator):
 class MRS_OT_base_mask(bpy.types.Operator):
     bl_idname='mrs.base_mask'
     bl_description="基準メッシュからマスクを作成します。"
-    bl_label='Base mesh mask preparation'
+    bl_label='Reference mesh mask preparation'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[(k,k,'') for k in ('SELECT','MASK','GROW','SHRINK')])
     def execute(self,c):
@@ -661,11 +661,11 @@ class MRS_OT_clip(bpy.types.Operator):
         sculpt=ob.mode=='SCULPT'; mesh=ob.data
         try:
             if self.action=='BUILD':
-                if not ref or ref==ob or ref.mode!='OBJECT': raise ValueError('ベースのマスク作成後、作業メッシュを選択してください')
+                if not ref or ref==ob or ref.mode!='OBJECT': raise ValueError('基準メッシュのマスク作成後、作業メッシュを選択してください')
                 base_mask=ref.data.attributes.get('.sculpt_mask')
-                if not base_mask: raise ValueError('先にベースメッシュのマスクを作成してください')
+                if not base_mask: raise ValueError('先に基準メッシュのマスクを作成してください')
                 mv=np.empty(len(ref.data.vertices),dtype=np.float32); base_mask.data.foreach_get('value',mv)
-                if not np.any(mv>=.5): raise ValueError('ベースマスクが空です')
+                if not np.any(mv>=.5): raise ValueError('基準メッシュのマスクが空です')
                 loops=boundary_loops(ref.data)
                 if not loops: raise ValueError('閉じた穴の境界がありません')
                 def coords(o):
@@ -798,7 +798,7 @@ class MRS_OT_clear_mask(bpy.types.Operator):
 
 class MRS_OT_overlap_mask(bpy.types.Operator):
     bl_idname='mrs.overlap_mask'
-    bl_description="ZEISSで選択した面に近いCT頂点をマスクします。投影許容距離を使います。"
+    bl_description="基準メッシュで選択した面に近い作業メッシュの頂点をマスクします。投影許容距離を使います。"
     bl_label='Protect overlapping surface'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -809,7 +809,7 @@ class MRS_OT_overlap_mask(bpy.types.Operator):
         try:
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             ref.data.calc_loop_triangles()
-            if not len(ref.data.loop_triangles): raise ValueError('ベースメッシュに面がありません')
+            if not len(ref.data.loop_triangles): raise ValueError('基準メッシュに面がありません')
             verts=[ref.matrix_world@v.co for v in ref.data.vertices]
             tris=[tuple(t.vertices) for t in ref.data.loop_triangles]
             tree=BVHTree.FromPolygons(verts,tris,all_triangles=True)
@@ -842,7 +842,7 @@ class MRS_OT_overlap_mask(bpy.types.Operator):
 
 class MRS_OT_select_reference(bpy.types.Operator):
     bl_idname='mrs.select_reference'
-    bl_description="基準ZEISSの全頂点・辺・面を選択します。形状は変えません。"
+    bl_description="基準メッシュの全頂点・辺・面を選択します。形状は変えません。"
     bl_label='Select entire reference mesh'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -857,7 +857,7 @@ class MRS_OT_select_reference(bpy.types.Operator):
 
 class MRS_OT_hole_limit(bpy.types.Operator):
     bl_idname='mrs.hole_limit'
-    bl_description="ZEISSの全閉境界に対応するCT面を探し、そこにつながるマスクだけを残します。Escで中断できます。"
+    bl_description="基準メッシュの全閉境界に対応する作業メッシュ面を探し、そこにつながるマスクだけを残します。Escで中断できます。"
     bl_label='Limit mask using reference hole boundaries'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -983,7 +983,7 @@ class MRS_OT_hole_limit(bpy.types.Operator):
 
 class MRS_OT_purge_overlap(bpy.types.Operator):
     bl_idname='mrs.purge_overlap'
-    bl_description="ZEISSの既存実測面に対応するCT頂点を保護マスクから除外します。距離上限なし。境界保護と法線保護を参照します。再実行はマスクを作り直します。"
+    bl_description="基準メッシュの既存実測面に対応する作業メッシュの頂点を保護マスクから除外します。距離上限なし。境界保護と法線保護を参照します。再実行はマスクを作り直します。"
     bl_label='Exclude mask over existing surface'
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
@@ -1044,7 +1044,7 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                 q,n,idx,d=tree.find_nearest(p)
                 if q is None or n is None or n.length_squared==0: continue
                 # Reject strongly opposite-facing walls, but allow internal triangle edges
-                # and oblique offsets from rough CT surfaces.
+                # and oblique offsets from rough 作業メッシュ surfaces.
                 if protect_normals:
                     vn=normal_matrix@vtx.normal
                     if vn.length_squared>1e-20 and orientation*vn.normalized().dot(n.normalized())<-.5:
@@ -1643,7 +1643,7 @@ class MRS_OT_bridge_capture(bpy.types.Operator):
     bl_description="編集モードで選択した連続境界辺を接合側として登録します。分岐なしの1本の境界が必要です。"
     bl_label='Register boundary / 境界線登録'
     bl_options={'REGISTER','UNDO'}
-    side: EnumProperty(items=[('A','ZEISS',''),('B','CT','')])
+    side: EnumProperty(items=[('A','Reference mesh / 基準メッシュ',''),('B','Working mesh / 作業メッシュ','')])
     def execute(self,c):
         import bmesh
         ob=c.object; s=c.scene.mrs
@@ -1665,7 +1665,7 @@ class MRS_OT_bridge_capture(bpy.types.Operator):
 
 class MRS_OT_bridge_clear(bpy.types.Operator):
     bl_idname='mrs.bridge_clear'
-    bl_description="ZEISS側とCT側の接合境界登録を解除します。形状は変更しません。"
+    bl_description="基準メッシュ側と作業メッシュ側の接合境界登録を解除します。形状は変更しません。"
     bl_label='Clear boundaries / 境界登録解除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -1788,7 +1788,7 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
 _region_cache={}
 def extraction_rim(s):
     ref=s.projection_source
-    if not ref or ref.type!='MESH' or ref.mode!='OBJECT': raise ValueError('基準ZEISSをObject Modeにしてください')
+    if not ref or ref.type!='MESH' or ref.mode!='OBJECT': raise ValueError('基準メッシュをObject Modeにしてください')
     if any(m.show_viewport for m in ref.modifiers) or ref.data.shape_keys:
         raise ValueError('基準メッシュのモディファイアを適用してください')
     if s.extraction_rim_ref==ref and s.extraction_rim_data:
@@ -1901,7 +1901,7 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
     def invoke(self,c,e):
         s=c.scene.mrs; ref=s.guide_source or s.projection_source
         if not c.area or c.area.type!='VIEW_3D' or not ref or projection_preview.get('ref')!=ref or not projection_preview.get('loops'):
-            self.report({'ERROR'},'先に基準ZEISSの境界を取得・表示してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'先に基準メッシュの境界を取得・表示してください'); return {'CANCELLED'}
         self.ref=ref; self.area=c.area; self.region=next(r for r in c.area.regions if r.type=='WINDOW'); self.rv=c.space_data.region_3d
         self.area.header_text_set('オレンジの穴輪郭をクリック / Esc: 中止')
         c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
@@ -1938,18 +1938,18 @@ class MRS_OT_extraction_pick_rim(bpy.types.Operator):
 
 class MRS_OT_extraction_activate(bpy.types.Operator):
     bl_idname='mrs.extraction_activate'
-    bl_label='Activate CT / CTを作業対象にする'
-    bl_description='指定CTをアクティブにしてSculpt Modeへ切り替える。形状やマスクは変更しない'
+    bl_label='Activate working mesh / 作業メッシュをアクティブにする'
+    bl_description='指定作業メッシュをアクティブにしてSculpt Modeへ切り替える。形状やマスクは変更しない'
     bl_options={'INTERNAL'}
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
         if not ob or ob==s.projection_source or ob.type!='MESH' or not c.view_layer.objects.get(ob.name):
-            self.report({'ERROR'},'別々のZEISS・CTを指定してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'別々の基準メッシュ・作業メッシュを指定してください'); return {'CANCELLED'}
         try:
             if c.object==ob and ob.mode=='SCULPT': return {'FINISHED'}
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             ob.hide_set(False)
-            if not ob.visible_get(): raise ValueError('CTのコレクションを表示してください')
+            if not ob.visible_get(): raise ValueError('作業メッシュのコレクションを表示してください')
             for item in c.selected_objects: item.select_set(False)
             ob.select_set(True); c.view_layer.objects.active=ob
             bpy.ops.object.mode_set(mode='SCULPT')
@@ -1966,19 +1966,19 @@ class MRS_OT_extraction_region(bpy.types.Operator):
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
         if not ob or ob.type!='MESH' or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
-            self.report({'ERROR'},'CTをアクティブにし、DyntopoをOFFにしてください'); return {'CANCELLED'}
+            self.report({'ERROR'},'作業メッシュをアクティブにし、DyntopoをOFFにしてください'); return {'CANCELLED'}
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
         if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys:
-            self.report({'ERROR'},'モディファイア・シェイプキーのないCTを使用してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'モディファイア・シェイプキーのない作業メッシュを使用してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'; mesh=ob.data
         try:
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             if self.action=='BUILD':
                 ref,raw,ring=extraction_rim(s)
-                if ref==ob: raise ValueError('ZEISSとCTを別メッシュにしてください')
+                if ref==ob: raise ValueError('基準メッシュと作業メッシュを別メッシュにしてください')
                 allowed,coords=extraction_footprint(ring,ob,float(s.extraction_margin))
-                if not allowed.any(): raise ValueError('指定領域にCT頂点がありません')
+                if not allowed.any(): raise ValueError('指定領域に作業メッシュの頂点がありません')
                 # Only one cached preview; no KD tree, no per-stroke work.
                 mesh.calc_loop_triangles()
                 tri=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32); mesh.loop_triangles.foreach_get('vertices',tri)
@@ -2023,7 +2023,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
             if c.area: c.area.tag_redraw()
 
 WORKFLOW_STEPS=(
-    ('Choose CT','作業メッシュの指定'),
+    ('Choose working mesh','作業メッシュの指定'),
     ('Region and fill','領域指定・一括塗り'),
     ('Manual edit (optional)','手塗り（任意）'),
     ('Extract surface','面出し'),
@@ -2056,7 +2056,7 @@ class MRS_OT_workflow_open(bpy.types.Operator):
 
 class MRS_OT_workflow_nav(bpy.types.Operator):
     bl_idname='mrs.workflow_nav'
-    bl_description="次へ進む・戻る・終了。最初の次へでは選択済みの穴を引き継ぎCTをスカルプトモードに切り替えます。"
+    bl_description="次へ進む・戻る・終了。最初の次へでは選択済みの穴を引き継ぎ作業メッシュをスカルプトモードに切り替えます。"
     bl_label='Extraction workflow navigation'
     bl_options={'INTERNAL'}
     action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
@@ -2069,9 +2069,9 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
                 if not ref or not raw:
                     self.report({'WARNING'},'先に「穴の境界」で穴の輪郭を選択してください'); return {'CANCELLED'}
                 if not ob or ob==ref or ob.type!='MESH' or ref.type!='MESH' or ref.mode!='OBJECT':
-                    self.report({'WARNING'},'基準ZEISSとは別のCTメッシュを指定してください'); return {'CANCELLED'}
+                    self.report({'WARNING'},'基準メッシュとは別の作業メッシュを指定してください'); return {'CANCELLED'}
                 if ob.data.users>1 or any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
-                    self.report({'WARNING'},'CTは共有データ・未適用モディファイア・シェイプキー・Dyntopoなしで使用してください'); return {'CANCELLED'}
+                    self.report({'WARNING'},'作業メッシュは共有データ・未適用モディファイア・シェイプキー・Dyntopoなしで使用してください'); return {'CANCELLED'}
                 try:
                     d=json.loads(raw)
                     if not d['closed'] or d['counts']!=[len(ref.data.vertices),len(ref.data.edges),len(ref.data.polygons)]:
@@ -2091,7 +2091,7 @@ class MRS_OT_workflow_nav(bpy.types.Operator):
         if c.area: c.area.tag_redraw()
         return {'FINISHED'}
 
-_NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠いCTも対応","hole_margin":"大きい＝CT辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近のCTを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
+_NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠い作業メッシュも対応","hole_margin":"大きい＝作業メッシュ辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近の作業メッシュを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
 def numeric_help(layout,s,key):
     if s.show_numeric_help and s.language=='JA' and key in _NUMERIC_HINTS:
         layout.label(text=_NUMERIC_HINTS[key])
@@ -2111,13 +2111,13 @@ def draw_extraction_workflow(layout,c):
     if step==0:
         ref,raw=extraction_setup_reference(s)
         if ref and raw:
-            body.label(text=tr('ZEISS: ','ZEISS：')+ref.name,icon='CHECKMARK')
+            body.label(text=tr('Reference: ','基準：')+ref.name,icon='CHECKMARK')
             body.label(text=tr('Selected hole ready','選択済みの穴を使用'),icon='CHECKMARK')
         else:
             body.label(text=tr('First select a rim in Hole Boundaries','先に「穴の境界」で輪郭を選択'),icon='INFO')
             if not s.show_boundary:
                 body.prop(s,'show_boundary',text=tr('Open Hole Boundaries','穴の境界を開く'),toggle=True)
-        body.prop(s,'projection_target',text=tr('CT mesh','CTメッシュ'))
+        body.prop(s,'projection_target',text=tr('Working mesh','作業メッシュ'))
         body.label(text=tr('Next automatically enters Sculpt Mode','次へ進むと自動でスカルプトモードへ'))
     elif step==1:
         body.prop(s,'extraction_margin',text=tr('Region margin','輪郭余白'))
@@ -2198,7 +2198,7 @@ class MRS_OT_cleanup_nav(bpy.types.Operator):
 
 class MRS_OT_cleanup_activate(bpy.types.Operator):
     bl_idname='mrs.cleanup_activate'
-    bl_description="指定した抽出済みCTをアクティブにし、Sculpt Modeに切り替えます。"
+    bl_description="指定した抽出済み作業メッシュをアクティブにし、Sculpt Modeに切り替えます。"
     bl_label='Activate extracted mesh / 抽出メッシュを作業対象にする'
     bl_options={'INTERNAL'}
     def execute(self,c):
@@ -2233,8 +2233,8 @@ def draw_cleanup_workflow(layout,c):
     box.label(text=f'{step+1} / {len(CLEANUP_STEPS)}  '+CLEANUP_STEPS[step][int(ja)])
     body=box.column(align=True)
     if step==0:
-        body.prop(s,'cleanup_source',text=tr('Reference (ZEISS)','基準（ZEISS）'))
-        body.prop(s,'cleanup_target',text=tr('Extracted CT','抽出済みCT'))
+        body.prop(s,'cleanup_source',text=tr('Reference mesh','基準メッシュ'))
+        body.prop(s,'cleanup_target',text=tr('Working mesh (extracted)','抽出済み作業メッシュ'))
         body.operator('mrs.cleanup_activate',text=tr('Activate extracted mesh','抽出メッシュを作業対象にする'))
         body.label(text=tr('Use a separate extracted mesh; Dyntopo OFF','抽出済みの別メッシュを使用・Dyntopo OFF'))
     elif step==1:
@@ -2365,7 +2365,7 @@ def guide_fit(ref,raw,rings,resolution):
     u=vh[0]; v=np.cross(axis,u)
     frame=np.column_stack((u,v,axis))
     rim3=unit@frame; xy=rim3[:,:2]
-    # Collect topological rings from the ZEISS surface, not arbitrary nearby inner walls.
+    # Collect topological rings from the 基準メッシュ surface, not arbitrary nearby inner walls.
     mesh=ref.data
     edges=np.empty(len(mesh.edges)*2,dtype=np.int32); mesh.edges.foreach_get('vertices',edges)
     edges=edges.reshape(-1,2)
@@ -2458,16 +2458,16 @@ def guide_fit(ref,raw,rings,resolution):
 
 class MRS_OT_guide_capture(bpy.types.Operator):
     bl_idname='mrs.guide_capture'
-    bl_description="基準ZEISSの編集モードで選択した1つの閉じた境界を推定面用に登録します。"
+    bl_description="基準メッシュの編集モードで選択した1つの閉じた境界を推定面用に登録します。"
     bl_label='Register guide hole / 推定する穴を登録'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
         import bmesh
         s=c.scene.mrs; ob=c.object
         if not ob or ob.type!='MESH' or ob.mode!='EDIT' or guide_owned(ob):
-            self.report({'ERROR'},'ZEISSを編集モードにして境界辺を選択してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'基準メッシュを編集モードにして境界辺を選択してください'); return {'CANCELLED'}
         if s.guide_target==ob:
-            self.report({'ERROR'},'CTではなく基準ZEISSの境界を選んでください'); return {'CANCELLED'}
+            self.report({'ERROR'},'作業メッシュではなく基準メッシュの境界を選んでください'); return {'CANCELLED'}
         try:
             bm=bmesh.from_edit_mesh(ob.data)
             edges=[e for e in bm.edges if e.select and not e.hide]
@@ -2490,7 +2490,7 @@ class MRS_OT_guide_build(bpy.types.Operator):
         if c.mode!='OBJECT':
             self.report({'ERROR'},'オブジェクトモードに戻ってください'); return {'CANCELLED'}
         if not ref or guide_owned(ref) or not s.guide_boundary_data:
-            self.report({'ERROR'},'先にZEISSの穴を登録してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'先に基準メッシュの穴を登録してください'); return {'CANCELLED'}
         try:
             coords,faces,axis,quad=guide_fit(ref,s.guide_boundary_data,s.guide_rings,s.guide_resolution)
             mesh=bpy.data.meshes.new('MRS Surface Guide')
@@ -2513,7 +2513,7 @@ class MRS_OT_guide_build(bpy.types.Operator):
 
 class MRS_OT_guide_delete(bpy.types.Operator):
     bl_idname='mrs.guide_delete'
-    bl_description="生成した推定面ガイドだけを削除します。CTの形状やマスクは変更しません。"
+    bl_description="生成した推定面ガイドだけを削除します。作業メッシュの形状やマスクは変更しません。"
     bl_label='Delete estimated guide / 推定面を削除'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
@@ -2526,17 +2526,17 @@ class MRS_OT_guide_delete(bpy.types.Operator):
 
 class MRS_OT_guide_activate(bpy.types.Operator):
     bl_idname='mrs.guide_activate'
-    bl_description="指定した作業CTをアクティブにしてSculpt Modeへ移ります。推定面は編集対象になりません。"
-    bl_label='Activate CT / CTをスカルプト対象にする'
+    bl_description="指定した作業メッシュをアクティブにしてSculpt Modeへ移ります。推定面は編集対象になりません。"
+    bl_label='Activate working mesh / 作業メッシュをスカルプト対象にする'
     bl_options={'INTERNAL'}
     def execute(self,c):
         s=c.scene.mrs; ob=s.guide_target
         if not ob or ob.type!='MESH' or ob==s.guide_source or guide_owned(ob) or not c.view_layer.objects.get(ob.name):
-            self.report({'ERROR'},'別のCTメッシュを指定してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'別の作業メッシュを指定してください'); return {'CANCELLED'}
         try:
             if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             ob.hide_set(False)
-            if not ob.visible_get(): raise ValueError('CTのコレクションを表示してください')
+            if not ob.visible_get(): raise ValueError('作業メッシュのコレクションを表示してください')
             for item in c.selected_objects: item.select_set(False)
             ob.select_set(True); c.view_layer.objects.active=ob
             bpy.ops.object.mode_set(mode='SCULPT')
@@ -2557,7 +2557,7 @@ class MRS_OT_guide_mask(bpy.types.Operator):
         if not guide_owned(guide) or s.guide_dirty:
             self.report({'ERROR'},'現在の設定で推定面を生成してください'); return {'CANCELLED'}
         if not ob or ob.type!='MESH' or ob==s.guide_source or guide_owned(ob) or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
-            self.report({'ERROR'},'別のCTをアクティブにしてDyntopoを解除してください'); return {'CANCELLED'}
+            self.report({'ERROR'},'別の作業メッシュをアクティブにしてDyntopoを解除してください'); return {'CANCELLED'}
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'
@@ -2588,7 +2588,7 @@ class MRS_OT_guide_mask(bpy.types.Operator):
                 keep=(abs(signed)<=tol if mode=='NEAR' else signed>tol if mode=='OUTER' else signed<-tol)
                 if keep: values[i]=1.; protected+=1
                 elif not add: values[i]=0.
-            if not matched: raise ValueError('推定面に対応するCT頂点がありません。位置・探索距離を確認してください')
+            if not matched: raise ValueError('推定面に対応する作業メッシュの頂点がありません。位置・探索距離を確認してください')
             yield 98,'Applying guide mask'
             if not mask: mask=mesh.attributes.new('.sculpt_mask','FLOAT','POINT')
             mask.data.foreach_set('value',values); mesh.update(); ob.update_tag()
@@ -2619,14 +2619,14 @@ def draw_guide_workflow(box,c):
         box.prop(s,'guide_color',text=tr('Color','色'))
         box.prop(s,'guide_alpha',text=tr('Opacity','不透明度'))
         numeric_help(box,s,'guide_alpha')
-        box.prop(s,'guide_xray',text=tr('Show through CT','CT越しにも表示'))
+        box.prop(s,'guide_xray',text=tr('Show through working mesh','作業メッシュ越しにも表示'))
         box.prop(s,'guide_wire',text=tr('Wireframe','ワイヤー表示'))
         box.operator('mrs.guide_delete',text=tr('Delete guide','推定面を削除'))
     box.separator()
-    row=box.row(); row.prop(s,'show_guide_mask',text=tr('Mask and edit CT','推定面マスク・手動修正'),icon='TRIA_DOWN' if s.show_guide_mask else 'TRIA_RIGHT',emboss=False)
+    row=box.row(); row.prop(s,'show_guide_mask',text=tr('Mask and edit working mesh','推定面マスク・手動修正'),icon='TRIA_DOWN' if s.show_guide_mask else 'TRIA_RIGHT',emboss=False)
     if not s.show_guide_mask: return
-    box.prop(s,'guide_target',text=tr('Working CT','作業CT'))
-    box.operator('mrs.guide_activate',text=tr('Activate CT for sculpt','CTをスカルプト対象にする'))
+    box.prop(s,'guide_target',text=tr('Working mesh','作業メッシュ'))
+    box.operator('mrs.guide_activate',text=tr('Activate working mesh for sculpt','作業メッシュをスカルプト対象にする'))
     body=box.column()
     body.enabled=guide_owned(s.guide_object) and not s.guide_dirty
     body.prop(s,'guide_mask_mode',text=tr('Protect','マスクする範囲'))
@@ -2719,7 +2719,7 @@ def draw_boundary_tools(box,c):
 
 # Provenance is an inferred geometric classification, not edit history.
 PROVENANCE_NAMES=('ZEISS_original','CT_original','ZEISS_modified','CT_modified','Uncertain_or_seam')
-PROVENANCE_JA=('ZEISS実測由来','CT実測由来','ZEISS修正','CT修正','不明・接合')
+PROVENANCE_JA=('基準メッシュ原本由来','作業メッシュ原本由来','基準メッシュ修正','作業メッシュ修正','不明・接合')
 PROVENANCE_COLORS=('provenance_color_a','provenance_color_b','provenance_color_ap','provenance_color_bp','provenance_color_unknown')
 
 def provenance_read(ob):
@@ -2982,7 +2982,7 @@ class MRS_OT_compare_calculate(bpy.types.Operator):
             if not c.preferences.edit.use_global_undo: raise ValueError('Global Undoを有効にしてください')
             if ob.data.users!=1: raise ValueError('作業メッシュのデータを単独ユーザー化してください')
             if c.mode=='SCULPT':
-                if c.object!=ob or ob.use_dynamic_topology_sculpting: raise ValueError('作業CT/ZEISSをアクティブにしDyntopoをOFFにしてください')
+                if c.object!=ob or ob.use_dynamic_topology_sculpting: raise ValueError('作業メッシュをアクティブにしDyntopoをOFFにしてください')
                 sculpt=True; bpy.ops.object.mode_set(mode='OBJECT')
             if c.mode!='OBJECT' or orig.mode!='OBJECT' or ob.mode!='OBJECT': raise ValueError('Object Modeまたは作業対象のSculpt Modeで実行してください')
             if s.compare_display and s.compare_display!=ob and s.compare_display.mode!='OBJECT': raise ValueError('前の比較対象をObject Modeにしてください')
@@ -3085,19 +3085,19 @@ def draw_provenance(box,c):
         row=box.row(align=True); split=row.split(factor=.78,align=True)
         split.prop(s,prop,text=''); split.prop(s,col,text='')
     if step==0:
-        entry('provenance_a','provenance_color_a','A: ZEISS original','A：ZEISS原本')
-        entry('provenance_b','provenance_color_b','B: CT original','B：CT原本')
-        entry('provenance_ap','provenance_color_ap',"A': ZEISS working","A'：ZEISS作業中・修正後")
-        entry('provenance_bp','provenance_color_bp',"B': CT working","B'：CT作業中・修正後")
+        entry('provenance_a','provenance_color_a','A: Reference original','A：基準メッシュ原本')
+        entry('provenance_b','provenance_color_b','B: Working mesh original','B：作業メッシュ原本')
+        entry('provenance_ap','provenance_color_ap',"A': Reference edited","A'：基準メッシュ修正中・修正後")
+        entry('provenance_bp','provenance_color_bp',"B': Working mesh edited","B'：作業メッシュ修正中・修正後")
         box.label(text=tr('Only one pair is needed to compare','比較だけなら1ペアでOK'))
     elif step==1 or step==2:
         box.prop(s,'compare_pair',text=tr('Pair','比較対象'))
         if s.compare_pair=='A':
-            entry('provenance_a','provenance_color_a','Original','ZEISS原本')
-            entry('provenance_ap','provenance_color_ap','Working','ZEISS作業中')
+            entry('provenance_a','provenance_color_a','Original','基準メッシュ原本')
+            entry('provenance_ap','provenance_color_ap','Working','基準メッシュ修正中')
         else:
-            entry('provenance_b','provenance_color_b','Original','CT原本')
-            entry('provenance_bp','provenance_color_bp','Working','CT作業中')
+            entry('provenance_b','provenance_color_b','Original','作業メッシュ原本')
+            entry('provenance_bp','provenance_color_bp','Working','作業メッシュ修正中')
         box.prop(s,'provenance_tolerance',text=tr('Change tolerance','差分許容距離'))
         numeric_help(box,s,'provenance_tolerance')
         box.prop(s,'provenance_use_normals',text=tr('Also compare normals','法線角度も比較する'))
@@ -3471,8 +3471,8 @@ class MRS_PT_panel(bpy.types.Panel):
         if box is not None:
             box.label(text=tr('Join two open boundaries','2つのメッシュの境界線を接合'))
             for side,ob,raw in (('A',s.bridge_a,s.bridge_a_data),('B',s.bridge_b,s.bridge_b_data)):
-                label=('ZEISS' if side=='A' else 'CT')
-                row=box.row(); row.operator('mrs.bridge_capture',text=tr('Register '+label,label+'側の境界を登録')).side=side
+                label=tr('Reference mesh','基準メッシュ') if side=='A' else tr('Working mesh','作業メッシュ')
+                row=box.row(); row.operator('mrs.bridge_capture',text=tr('Register '+label+' boundary',label+'の境界を登録')).side=side
                 if ob and raw:
                     try: box.label(text=f'{ob.name}: {len(json.loads(raw)["ids"])} vertices')
                     except Exception: box.label(text=tr('Register again','再登録してください'))
