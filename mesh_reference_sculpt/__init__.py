@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,1),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,2),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -1180,7 +1180,7 @@ class MRS_OT_review_mask(bpy.types.Operator):
 
 class MRS_OT_extract_mask(bpy.types.Operator):
     bl_idname='mrs.extract_mask'
-    bl_description="マスク面を別オブジェクトとして出力。通常の面出しは全頂点がマスクされた面のみ。ゴミ取りはマスクに触れる面を保持します。元の形状は保持します。"
+    bl_description="マスクに接する元の面を別オブジェクトとして出力。頂点が1つでもマスク内なら面を保持し、境界の細い三角面の取りこぼしを抑えます。元の形状は保持します。"
     bl_label='Extract mesh with outline band'
     bl_options={'REGISTER','UNDO'}
     masked: BoolProperty(default=False)
@@ -1215,8 +1215,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             bm.from_mesh(ob.data); bm.verts.index_update()
             # Keep every original face touching the expanded selection.
             allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if not self.cleanup and not self.simple and ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
-            test=all if self.simple and not self.cleanup else any
-            remove=[f for f in bm.faces if not test(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
+            remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
             if remove: bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
             if not bm.faces: raise ValueError('保護されていない面がありません')
@@ -1865,13 +1864,13 @@ def extraction_footprint(ring,ob,margin):
     return allowed,coords
 
 def extraction_faces_inside(mesh,allowed):
-    # Match the original restricted paint/extract workflow: only fully
-    # masked original faces are extracted, not the neighboring face band.
+    # Keep faces touching the paintable region, including partial rim faces.
+    # The final mask is still restricted to the actual allowed vertices.
     starts=np.empty(len(mesh.polygons),dtype=np.int32)
     corners=np.empty(len(mesh.loops),dtype=np.int32)
     mesh.polygons.foreach_get('loop_start',starts)
     mesh.loops.foreach_get('vertex_index',corners)
-    inside=np.logical_and.reduceat(allowed[corners],starts) if len(starts) else np.zeros(0,dtype=bool)
+    inside=np.logical_or.reduceat(allowed[corners],starts) if len(starts) else np.zeros(0,dtype=bool)
     return inside,corners,starts
 
 def extraction_invert_region(c,ob,allowed):
@@ -1879,7 +1878,7 @@ def extraction_invert_region(c,ob,allowed):
     # mask inversion using temporary sculpt visibility, then restore it.
     mesh=ob.data; n=len(mesh.vertices)
     inside,corners,starts=extraction_faces_inside(mesh,allowed)
-    if not inside.any(): raise ValueError('領域内に完全に含まれる面がありません。輪郭余白を調整してください')
+    if not inside.any(): raise ValueError('領域に接する面がありません。領域範囲を調整してください')
     counts=np.diff(np.append(starts,len(corners)))
     visible=np.zeros(n,dtype=bool)
     visible[corners[np.repeat(inside,counts)]]=True
@@ -1916,7 +1915,7 @@ def extraction_invert_region(c,ob,allowed):
         # Native sculpt inversion may include vertices on hidden boundaries.
         # Remove only outside-region values, never run another geometry test.
         values[~allowed]=0
-        if not np.all(values[visible]>=.5):
+        if not np.all(values[visible & allowed]>=.5):
             raise ValueError('領域内のマスク反転が完了しませんでした。元のマスクを復元します')
         mask.data.foreach_set('value',values)
         ok=True
@@ -2040,7 +2039,7 @@ def extraction_setup_reference(s):
 class MRS_OT_extraction_region(bpy.types.Operator):
     bl_idname='mrs.extraction_region'
     bl_label='Specify region and fill / 領域指定して塗りつぶし'
-    bl_description='選択済みの穴輪郭と領域範囲から、空のマスクを標準マスク反転で一括塗り。領域制限は自動解除しスカルプトへ戻ります。既存マスクは置き換えます'
+    bl_description='選択済みの穴輪郭と領域範囲から、空のマスクを標準マスク反転で一括塗り。境界に接する面も塗り対象にし、範囲外の頂点マスクは解除します。既存マスクは置き換えます'
     bl_options={'REGISTER','UNDO'}
     def execute(self,c):
         s=c.scene.mrs; ob=s.projection_target
