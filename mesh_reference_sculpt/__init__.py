@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,31,9),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,32,0),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -42,8 +42,7 @@ class MRSSettings(bpy.types.PropertyGroup):
     clone_protect_mask: BoolProperty(default=True,description='ONで既存スカルプトマスクを保護。完全マスク頂点は移動せず、部分マスクは転写量を減らす')
     show_bridge: BoolProperty(default=False,description="境界線接合と点打ちパッチの設定を展開します")
     show_projection: BoolProperty(default=False,description="領域抽出の設定を表示します")
-    workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="抽出ワークフローの表示状態")
-    workflow_step: IntProperty(default=0,min=0,max=2,options={'SKIP_SAVE'},description="現在の抽出工程")
+    workflow_active: BoolProperty(default=False,options={'SKIP_SAVE'},description="面抽出パネルの開閉")
     extraction_rim_ref: PointerProperty(type=bpy.types.Object,description='画面から選んだ抽出用境界の基準メッシュ')
     extraction_rim_data: StringProperty(default='',description='画面から選択した閉じた穴の境界')
     extraction_region_target: PointerProperty(type=bpy.types.Object,description='現在の領域指定先作業メッシュ')
@@ -2031,139 +2030,57 @@ class MRS_OT_extraction_activate(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
-class MRS_OT_extraction_region(bpy.types.Operator):
-    bl_idname='mrs.extraction_region'
-    bl_label='Build / fill extraction region'
-    bl_description='輪郭から領域を指定し、標準スカルプトのマスク反転で空のマスクを一括塗りします。反転後は領域制限を自動解除。距離・法線による面選別なし'
-    bl_options={'REGISTER','UNDO'}
-    action: EnumProperty(items=[('BUILD','Build','輪郭から領域を生成'),('FILL','Invert mask','標準マスク反転で一括塗り・領域解除'),('CLEAR','Clear','領域指定だけ解除')])
-    def execute(self,c):
-        s=c.scene.mrs; ob=s.projection_target
-        if not ob or ob.type!='MESH' or c.object!=ob or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
-            self.report({'ERROR'},'作業メッシュをアクティブにし、DyntopoをOFFにしてください'); return {'CANCELLED'}
-        if not c.preferences.edit.use_global_undo:
-            self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
-        if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys:
-            self.report({'ERROR'},'モディファイア・シェイプキーのない作業メッシュを使用してください'); return {'CANCELLED'}
-        sculpt=ob.mode=='SCULPT'; mesh=ob.data
-        try:
-            if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
-            if self.action=='BUILD':
-                ref,raw,ring=extraction_rim(s)
-                if ref==ob: raise ValueError('基準メッシュと作業メッシュを別メッシュにしてください')
-                allowed,coords=extraction_footprint(ring,ob,float(s.extraction_margin))
-                if not allowed.any(): raise ValueError('指定領域に作業メッシュの頂点がありません')
-                # Only one cached preview; no KD tree, no per-stroke work.
-                mesh.calc_loop_triangles()
-                tri=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32); mesh.loop_triangles.foreach_get('vertices',tri)
-                inside,_,_=extraction_faces_inside(mesh,allowed)
-                if not inside.any(): raise ValueError('領域内に完全に含まれる面がありません。輪郭余白を調整してください')
-                parents=np.empty(len(mesh.loop_triangles),dtype=np.int32)
-                mesh.loop_triangles.foreach_get('polygon_index',parents)
-                tri=tri.reshape(-1,3)[inside[parents]]
-                shader=gpu.shader.from_builtin('UNIFORM_COLOR')
-                batch=None
-                if len(tri):
-                    used,indices=np.unique(tri.reshape(-1),return_inverse=True)
-                    # NumPy returns platform-sized indices (usually int64).
-                    # Blender GPUIndexBuf requires contiguous 4-byte integers.
-                    indices=np.ascontiguousarray(indices.reshape(-1,3),dtype=np.int32)
-                    batch=batch_for_shader(shader,'TRIS',{'pos':np.ascontiguousarray(coords[used],dtype=np.float32)},indices=indices)
-                # Remove an old transient region only after new one is computed.
-                extraction_clear_region(s,ob)
-                s.extraction_filled_target=None
-                clip_attribute(mesh,'mrs_clip_allowed','POINT',allowed)
-                ob['mrs_clip_on']=True
-                s.extraction_region_target=ob; s.extraction_region_source=ref
-                s.extraction_region_signature=extraction_signature(s)
-                _region_cache.update(object=ob.as_pointer(),signature=s.extraction_region_signature,shader=shader,batch=batch)
-                s.workflow_step=1
-                self.report({'INFO'},f'指定領域: {int(allowed.sum())} 頂点')
-            elif self.action=='FILL':
-                if not extraction_region_ready(s): raise ValueError('先に領域を生成してください（設定変更時は再生成）')
-                allowed=clip_read(mesh,'mrs_clip_allowed',len(mesh.vertices))
-                if not allowed.any(): raise ValueError('指定領域が空です')
-                count=extraction_invert_region(c,ob,allowed)
-                extraction_clear_region(s,ob)
-                s.extraction_filled_target=ob
-                s.workflow_step=2
-                self.report({'INFO'},f'マスク反転・領域解除: {count} 頂点')
-            else: extraction_clear_region(s,ob)
-            mesh.update(); ob.update_tag()
-            return {'FINISHED'}
-        except Exception as ex:
-            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
-        finally:
-            if sculpt and ob.mode=='OBJECT' and c.object==ob: bpy.ops.object.mode_set(mode='SCULPT')
-            if c.area: c.area.tag_redraw()
-
-WORKFLOW_STEPS=(
-    ('Choose working mesh','メッシュ指定'),
-    ('Region and fill','領域指定'),
-    ('Extract surface','面出し'),
-)
-
 def extraction_setup_reference(s):
-    # The shared boundary selection is the single source of truth.
     if s.guide_source and s.guide_boundary_data:
         return s.guide_source,s.guide_boundary_data
     if s.extraction_rim_ref and s.extraction_rim_data:
         return s.extraction_rim_ref,s.extraction_rim_data
     return None,''
 
-class MRS_OT_workflow_open(bpy.types.Operator):
-    bl_idname='mrs.workflow_open'
-    bl_description="面抽出のステップ式パネルを開きます。操作結果を確認して次へ進みます。"
-    bl_label='Surface extraction workflow / 面を抽出'
-    bl_options={'INTERNAL'}
+class MRS_OT_extraction_region(bpy.types.Operator):
+    bl_idname='mrs.extraction_region'
+    bl_label='Specify region and fill / 領域指定して塗りつぶし'
+    bl_description='選択済みの穴輪郭と領域範囲から、空のマスクを標準マスク反転で一括塗り。領域制限は自動解除しスカルプトへ戻ります。既存マスクは置き換えます'
+    bl_options={'REGISTER','UNDO'}
     def execute(self,c):
-        s=c.scene.mrs
-        if not s.workflow_active: s.workflow_step=0
-        s.workflow_active=True
-        if s.workflow_step==0:
-            ref,raw=extraction_setup_reference(s)
-            if ref and ref!=s.projection_target: s.projection_source=ref
-        if c.area: c.area.tag_redraw()
-        # Keep the workflow in a real sidebar region, not a transient popup.
-        if c.area and c.area.type=='VIEW_3D': c.space_data.show_region_ui=True
-        return {'FINISHED'}
-
-class MRS_OT_workflow_nav(bpy.types.Operator):
-    bl_idname='mrs.workflow_nav'
-    bl_description="次へ進む・戻る・終了。最初の次へでは選択済みの穴を引き継ぎ作業メッシュをスカルプトモードに切り替えます。"
-    bl_label='Extraction workflow navigation'
-    bl_options={'INTERNAL'}
-    action: EnumProperty(items=[(k,k,'') for k in ('PREV','NEXT','RESET','CLOSE')])
-    def execute(self,c):
-        s=c.scene.mrs
-        if self.action=='PREV': s.workflow_step=max(0,s.workflow_step-1)
-        elif self.action=='NEXT':
-            if s.workflow_step==0:
-                ref,raw=extraction_setup_reference(s); ob=s.projection_target
-                if not ref or not raw:
-                    self.report({'WARNING'},'先に「穴の境界」で穴の輪郭を選択してください'); return {'CANCELLED'}
-                if not ob or ob==ref or ob.type!='MESH' or ref.type!='MESH' or ref.mode!='OBJECT':
-                    self.report({'WARNING'},'基準メッシュとは別の作業メッシュを指定してください'); return {'CANCELLED'}
-                if ob.data.users>1 or any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
-                    self.report({'WARNING'},'作業メッシュは共有データ・未適用モディファイア・シェイプキー・Dyntopoなしで使用してください'); return {'CANCELLED'}
-                try:
-                    d=json.loads(raw)
-                    if not d['closed'] or d['counts']!=[len(ref.data.vertices),len(ref.data.edges),len(ref.data.polygons)]:
-                        raise ValueError('穴の輪郭を選び直してください')
-                    for i,p in zip(d['ids'],d['coords']):
-                        if (ref.data.vertices[i].co-Vector(p)).length>1e-7: raise ValueError('穴の輪郭を選び直してください')
-                    s.projection_source=ref; s.extraction_rim_ref=ref; s.extraction_rim_data=raw
-                    if bpy.ops.mrs.extraction_activate()!={'FINISHED'}: return {'CANCELLED'}
-                    if ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
-                except Exception as ex:
-                    self.report({'ERROR'},str(ex)); return {'CANCELLED'}
-            if s.workflow_step in (1,2) and (not s.projection_target or s.extraction_filled_target!=s.projection_target or extraction_region_ready(s)):
-                self.report({'WARNING'},'先にマスク反転を実行してください'); return {'CANCELLED'}
-            s.workflow_step=min(len(WORKFLOW_STEPS)-1,s.workflow_step+1)
-        elif self.action=='RESET': s.workflow_step=0
-        else: s.workflow_active=False
-        if c.area: c.area.tag_redraw()
-        return {'FINISHED'}
+        s=c.scene.mrs; ob=s.projection_target
+        ref,raw=extraction_setup_reference(s)
+        if not ref or not raw:
+            self.report({'ERROR'},'先に「穴の境界」で穴を選択してください'); return {'CANCELLED'}
+        if not ob or ob==ref or ob.type!='MESH' or ob.data.users>1 or not c.view_layer.objects.get(ob.name):
+            self.report({'ERROR'},'別の単独作業メッシュを指定してください'); return {'CANCELLED'}
+        if ref.type!='MESH' or ref.mode!='OBJECT':
+            self.report({'ERROR'},'基準メッシュをObject Modeにしてください'); return {'CANCELLED'}
+        if not c.preferences.edit.use_global_undo:
+            self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
+        if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
+            self.report({'ERROR'},'未適用モディファイア・シェイプキー・Dyntopoのない作業メッシュを使用してください'); return {'CANCELLED'}
+        try:
+            s.projection_source=ref; s.extraction_rim_ref=ref; s.extraction_rim_data=raw
+            # Validate the chosen boundary before switching the working object.
+            ref,raw,ring=extraction_rim(s)
+            if bpy.ops.mrs.extraction_activate()!={'FINISHED'}: return {'CANCELLED'}
+            if ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
+            bpy.ops.object.mode_set(mode='OBJECT')
+            # Compute the region once. No preview batch or separate build button.
+            allowed,coords=extraction_footprint(ring,ob,float(s.extraction_margin))
+            del coords
+            if not allowed.any(): raise ValueError('指定領域に作業メッシュの頂点がありません')
+            count=extraction_invert_region(c,ob,allowed)
+            extraction_clear_region(s,ob)
+            s.extraction_filled_target=ob
+            ob.data.update(); ob.update_tag()
+            if c.space_data and c.space_data.type=='VIEW_3D':
+                overlay=c.space_data.overlay
+                if hasattr(overlay,'show_sculpt_mask'): overlay.show_sculpt_mask=True
+            self.report({'INFO'},f'塗りつぶし完了: {count} 頂点')
+            return {'FINISHED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+        finally:
+            if c.object==ob and ob.mode=='OBJECT':
+                bpy.ops.object.mode_set(mode='SCULPT')
+            if c.area: c.area.tag_redraw()
 
 _NUMERIC_HINTS={"provenance_tolerance":"大きい＝一致増／小さい＝微差検出","provenance_match":"大きい＝遠い最終面も対応","provenance_tie":"大きい＝由来不明が増える","provenance_normal":"大きい＝角度差を許容（度）","guide_rings":"増やす＝広い周辺形状を参照","guide_resolution":"増やす＝細かい面・処理増","guide_alpha":"大きい＝濃く表示・形状不変","guide_tolerance":"大きい＝近傍帯が広がる","guide_reach":"大きい＝遠い面も対応・裏面注意","extract_overlap_steps":"増やす＝重なり幅増（段数）","hole_match":"大きい＝遠い作業メッシュも対応","hole_margin":"大きい＝作業メッシュ辺に沿う余白増","hole_depth":"大きい＝遠い対応を許容","purge_boundary":"大きい＝境界付近の作業メッシュを残す","overlap_distance":"大きい＝投影マスク増／反転後は減","base_mask_steps":"増やす＝1回の拡縮範囲増","boundary_width":"大きい＝太い線・生成時反映","bridge_smooth":"増やす＝新規接合部を平滑化","bridge_spacing":"小さい＝細かい三角面","debris_faces":"増やす＝除去候補が増える","debris_area":"増やす＝除去候補が増える","projection_margin_world":"正＝拡大／負＝縮小","projection_search":"旧設定・現在未使用","projection_depth":"旧設定・現在未使用","max_depth":"旧設定・現在未使用","max_lateral":"旧設定・現在未使用"}
 def mesh_field(layout,s,key,label):
@@ -2181,58 +2098,27 @@ def numeric_help(layout,s,key):
         layout.label(text=_NUMERIC_HINTS[key])
 
 
-def draw_extraction_workflow(layout,c):
+def draw_extraction_workflow(box,c):
     s=c.scene.mrs; ja=s.language=='JA'
     def tr(en,jp): return jp if ja else en
-    if not s.workflow_active:
-        layout.operator('mrs.workflow_open',text=tr('Surface extraction','面を抽出')); return
-    step=max(0,min(s.workflow_step,len(WORKFLOW_STEPS)-1))
-    box=layout.box(); row=box.row(align=True)
-    row.label(text=tr('Surface extraction','面の抽出'),icon='MOD_BOOLEAN')
-    row.operator('mrs.workflow_nav',text='',icon='X').action='CLOSE'
-    box.label(text=f'{step+1} / {len(WORKFLOW_STEPS)}  '+WORKFLOW_STEPS[step][int(ja)])
-    body=box.column(align=False)
-    if step==0:
-        ref,raw=extraction_setup_reference(s)
-        if ref and raw:
-            body.label(text=tr('Reference: ','基準：')+ref.name,icon='CHECKMARK')
-            body.label(text=tr('Selected hole ready','選択済みの穴を使用'),icon='CHECKMARK')
-        else:
-            body.label(text=tr('First select a rim in Hole Boundaries','「穴の境界」で穴を選択'),icon='INFO')
-            if not s.show_boundary:
-                body.prop(s,'show_boundary',text=tr('Open Hole Boundaries','穴の境界を開く'),toggle=True)
-        mesh_field(body,s,'projection_target',tr('Working mesh','作業メッシュ'))
-        body.label(text=tr('Next automatically enters Sculpt Mode','次へ：スカルプトに切替'))
-    elif step==1:
-        body.prop(s,'extraction_margin',text=tr('Region margin','輪郭余白'))
-        if s.show_numeric_help and ja: body.label(text='正＝拡大／負＝縮小（実距離）')
-        body.prop(s,'show_mask_region',text=tr('Show region','指定領域を表示'))
-        row=body.row(); row.scale_y=1.3
-        row.operator('mrs.extraction_region',text=tr('Build region','領域を指定')).action='BUILD'
-        row=body.row(); row.scale_y=1.5; row.enabled=extraction_region_ready(s)
-        row.operator('mrs.extraction_region',text=tr('Invert mask','マスク反転')).action='FILL'
-        body.label(text=tr('No depth/normal filtering','裏面も対象'))
-    else:
-        body.label(text=tr('Edit mask if needed','必要なら手塗りで調整'))
-        if c.object!=s.projection_target or c.mode!='SCULPT':
-            body.operator('mrs.extraction_activate',text=tr('Return to Sculpt','スカルプトに戻る'))
-        body.label(text=tr('Extract masked area','マスク部分を抽出'))
-        row=body.row(); row.scale_y=1.5
-        row.enabled=bool(s.projection_target and s.extraction_filled_target==s.projection_target and not extraction_region_ready(s))
-        op=row.operator('mrs.extract_mask',text=tr('Extract surface','面を生成')); op.masked=True; op.simple=True
-        body.label(text=tr('New object; no automatic extra band','別メッシュとして出力'))
-        body.label(text=tr('Clean unwanted faces in cleanup','余分な面はゴミ取りへ'))
+    ref,raw=extraction_setup_reference(s)
+    if not ref or not raw:
+        box.label(text=tr('Choose a hole first','先に穴の輪郭を選択'),icon='INFO')
+    mesh_field(box,s,'projection_target',tr('Working mesh','作業メッシュ選択'))
     box.separator()
-    row=box.row(align=True)
-    back=row.row(align=True); back.enabled=step>0
-    back.operator('mrs.workflow_nav',text=tr('Back','戻る'),icon='TRIA_LEFT').action='PREV'
-    if step==0:
-        nxt=row.row(align=True)
-        ref,raw=extraction_setup_reference(s)
-        nxt.enabled=bool(ref and raw and s.projection_target and s.projection_target!=ref and s.projection_target.type=='MESH')
-        nxt.operator('mrs.workflow_nav',text=tr('Next','次へ'),icon='TRIA_RIGHT').action='NEXT'
-    elif step==2: row.operator('mrs.workflow_nav',text=tr('Finish','終了'),icon='CHECKMARK').action='CLOSE'
-    box.operator('mrs.workflow_nav',text=tr('Return to first step','最初に戻る'),icon='LOOP_BACK').action='RESET'
+    box.prop(s,'extraction_margin',text=tr('Region margin','領域範囲'))
+    if s.show_numeric_help and ja: box.label(text='正＝拡大／負＝縮小（実距離）')
+    ob=s.projection_target
+    row=box.row(); row.scale_y=1.4
+    row.enabled=bool(ref and raw and ob and ob!=ref and ob.type=='MESH')
+    row.operator('mrs.extraction_region',text=tr('Specify region and fill','領域指定して塗りつぶし'))
+    box.separator()
+    if ob and s.extraction_filled_target==ob:
+        box.label(text=tr('Edit mask if needed','必要なら手塗りで調整'))
+    row=box.row(); row.scale_y=1.4
+    row.enabled=bool(ob and s.extraction_filled_target==ob and c.object==ob and ob.mode in {'OBJECT','SCULPT'})
+    op=row.operator('mrs.extract_mask',text=tr('Extract surface','面取り出し')); op.masked=True; op.simple=True
+
 
 CLEANUP_STEPS=(
     ('Choose meshes','メッシュの指定'),
@@ -3544,10 +3430,11 @@ class MRS_PT_panel(bpy.types.Panel):
             return box.column() if opened else None
         box=section('boundary','Hole boundaries','穴の境界')
         if box is not None: draw_boundary_tools(box,c)
-        row=l.row(); row.scale_y=1.5
-        row.operator('mrs.workflow_open',text=tr('Resume surface extraction' if s.workflow_active else 'Surface extraction','面の抽出' if s.workflow_active else '面を抽出'),icon='MOD_BOOLEAN')
+        box=l.box()
+        row=box.row()
+        row.prop(s,'workflow_active',text=tr('Surface extraction','面を抽出'),icon='TRIA_DOWN' if s.workflow_active else 'TRIA_RIGHT',emboss=False)
         if s.workflow_active:
-            draw_extraction_workflow(l,c)
+            draw_extraction_workflow(box.column(),c)
         row=l.row(); row.scale_y=1.5
         row.operator('mrs.cleanup_open',text=tr('Resume cleanup' if s.cleanup_active else 'Surface cleanup','ゴミ取り' if s.cleanup_active else 'ゴミ取り'),icon='MOD_BOOLEAN')
         if s.cleanup_active:
@@ -3594,7 +3481,7 @@ class MRS_PT_panel(bpy.types.Panel):
             box.label(text=tr('Use on local patches, not entire folded solids','局所面向け・内壁に注意'),icon='INFO')
 
 
-classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_workflow_open,MRS_OT_workflow_nav,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
+classes=(MRSSettings,MRS_OT_add_seed,MRS_OT_rim,MRS_OT_clear_rim,MRS_OT_classify,MRS_OT_projection_boundary,MRS_OT_projection_clear,MRS_OT_clip,MRS_OT_base_mask,MRS_OT_boundary_curve,MRS_OT_boundary_curve_material,MRS_OT_boundary_curve_solid_color,MRS_OT_clear_mask,MRS_OT_overlap_mask,MRS_OT_select_reference,MRS_OT_hole_limit,MRS_OT_purge_overlap,MRS_OT_native_mask_adjust,MRS_OT_outline_mask,MRS_OT_review_mask,MRS_OT_extract_mask,MRS_OT_orient_mask,MRS_OT_debris,MRS_OT_bridge,MRS_OT_bridge_capture,MRS_OT_bridge_clear,MRS_OT_bridge_seam,MRS_OT_cleanup_open,MRS_OT_cleanup_nav,MRS_OT_cleanup_activate,MRS_OT_guide_build,MRS_OT_guide_delete,MRS_OT_guide_activate,MRS_OT_guide_mask,MRS_OT_boundary_curve_manage,MRS_OT_boundary_for_extraction,MRS_OT_boundary_clear_registration,MRS_OT_provenance_generate,MRS_OT_provenance_recolor,MRS_OT_compare_calculate,MRS_OT_compare_display,MRS_OT_provenance_nav,MRS_OT_clone_surface,MRS_OT_extraction_pick_rim,MRS_OT_extraction_activate,MRS_OT_extraction_region,MRS_PT_panel)
 def register():
     global _mask_draw,_guide_handler
     _mask_draw=None
