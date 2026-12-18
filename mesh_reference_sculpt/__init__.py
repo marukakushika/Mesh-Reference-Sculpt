@@ -1,4 +1,4 @@
-bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,5),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
+bl_info={'name':'Mesh Reference Sculpt','author':'Mesh Reference Sculpt contributors','version':(0,34,6),'blender':(4,2,0),'location':'View3D > Sidebar > Reference Sculpt','category':'Sculpt'}
 import bpy, numpy as np, json, time
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
@@ -7,6 +7,86 @@ from bpy_extras import view3d_utils as vu
 from bpy.props import *
 import gpu
 from gpu_extras.batch import batch_for_shader
+
+
+# Shared progress UI for long operators. Blender data is accessed only on the main thread.
+_mrs_jobs = {}
+
+def mrs_progress_text(job, ja=True):
+    p=job['progress']
+    elapsed=time.monotonic()-job['start']
+    if p<2 or elapsed<.25:
+        eta='残り時間を計算中' if ja else 'Estimating time'
+    else:
+        remaining=max(0,int(np.ceil(elapsed*(100-p)/p)))
+        stamp=f'{remaining//60}m {remaining%60:02d}s' if remaining>=60 else f'{remaining}s'
+        eta=('残り 約 ' if ja else 'About ')+stamp+('' if ja else ' left')
+    return f'{p:.0f}%  |  {eta}'
+
+def mrs_progress_redraw(c):
+    if c.window and c.window.screen:
+        for area in c.window.screen.areas:
+            if area.type in {'VIEW_3D','STATUSBAR'}: area.tag_redraw()
+
+def mrs_progress_execute(self,c):
+    if not c.window or bpy.app.background:
+        work=self._process(c)
+        try:
+            while True: next(work)
+        except StopIteration as done: return done.value or {'CANCELLED'}
+        except Exception as ex:
+            self.report({'ERROR'},str(ex)); return {'CANCELLED'}
+    key=c.window.as_pointer()
+    if key in _mrs_jobs:
+        self.report({'WARNING'},'処理中です / Another operation is running'); return {'CANCELLED'}
+    self._mrs_key=key; self._work=self._process(c)
+    self._timer=c.window_manager.event_timer_add(.02,window=c.window)
+    _mrs_jobs[key]={'start':time.monotonic(),'progress':0.,'label':self.bl_label,'stage':'準備中 / Preparing'}
+    c.window_manager.progress_begin(0,100)
+    if not getattr(self,"_mrs_already_modal",False): c.window_manager.modal_handler_add(self)
+    mrs_progress_redraw(c)
+    return {'RUNNING_MODAL'}
+
+def mrs_progress_finish(self,c):
+    key=getattr(self,'_mrs_key',None)
+    if key not in _mrs_jobs: return
+    _mrs_jobs.pop(key,None)
+    c.window_manager.event_timer_remove(self._timer)
+    c.window_manager.progress_end()
+    if c.workspace: c.workspace.status_text_set(None)
+    mrs_progress_redraw(c)
+
+def mrs_progress_cancel(self,c):
+    try: self._work.close()
+    finally: mrs_progress_finish(self,c)
+
+def mrs_progress_modal(self,c,event):
+    if event.type=='ESC' and event.value=='PRESS':
+        if getattr(self,'_mrs_no_cancel',False): return {'RUNNING_MODAL'}
+        mrs_progress_cancel(self,c)
+        self.report({'INFO'},'処理を中断しました'); return {'CANCELLED'}
+    if event.type!='TIMER': return {'RUNNING_MODAL'}
+    try:
+        job=_mrs_jobs[self._mrs_key]
+        end=time.monotonic()+.045
+        while True:
+            prev_stage=job["stage"]
+            progress,label=next(self._work)
+            job['progress']=max(job['progress'],min(99.9,float(progress)))
+            job['stage']=label
+            job['no_cancel']=getattr(self,'_mrs_no_cancel',False)
+            if time.monotonic()>=end or label!=prev_stage or job['progress']>=98: break
+        c.window_manager.progress_update(job['progress'])
+        text=mrs_progress_text(job,c.scene.mrs.language=='JA')
+        if c.workspace: c.workspace.status_text_set(f'{job["stage"]} | {text}'+('' if job.get('no_cancel') else ' | Esc: Cancel'))
+        mrs_progress_redraw(c)
+        return {'RUNNING_MODAL'}
+    except StopIteration as done:
+        mrs_progress_finish(self,c); return done.value or {'CANCELLED'}
+    except Exception as ex:
+        try: self._work.close()
+        finally: mrs_progress_finish(self,c)
+        self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
 class MRSSettings(bpy.types.PropertyGroup):
 
@@ -171,19 +251,25 @@ class MRS_OT_projection_boundary(bpy.types.Operator):
     bl_idname='mrs.projection_boundary'
     bl_description="基準メッシュの閉じた開口境界をすべて検出し、オレンジの線で表示します。Object Modeで実行。元の形状は変更しません。"
     bl_label='Detect boundaries / 穴の境界を検出'
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ref=s.guide_source or s.projection_source
         if not ref or ref.type!='MESH' or ref.mode!='OBJECT' or ref.get('mrs_surface_guide'):
             self.report({'ERROR'},'基準メッシュをオブジェクトモードにしてください'); return {'CANCELLED'}
         if not s.guide_source: s.guide_source=ref
-        clear_projection_preview()
+        yield 2,"境界を検出 / Detecting boundaries"
         loops=boundary_loops(ref.data)
         if not loops:
             self.report({'WARNING'},'閉じた境界がありません'); return {'CANCELLED'}
         lines=[]
-        for loop in loops:
+        for i,loop in enumerate(loops):
+            yield 20+65*i/max(1,len(loops)),f"境界 {i+1}/{len(loops)}"
             for x,y in zip(loop,loop[1:]+loop[:1]):
                 lines.extend([ref.matrix_world@ref.data.vertices[x].co,ref.matrix_world@ref.data.vertices[y].co])
+        yield 95,"境界を表示 / Drawing boundaries"
+        clear_projection_preview()
         scene=c.scene
         shader=gpu.shader.from_builtin('UNIFORM_COLOR')
         batch=batch_for_shader(shader,'LINES',{'pos':lines})
@@ -547,12 +633,16 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
     bl_description="全穴または登録した1穴を実測座標に沿う閉じたPOLYカーブとして生成します。前回の専用カーブを置き換えます。"
     bl_label='Create boundary curve / 境界線カーブを作成'
     bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ref=s.guide_source or s.projection_source
         if not ref or ref.type!='MESH' or ref.mode!='OBJECT' or ref.get('mrs_surface_guide'):
             self.report({'ERROR'},'基準メッシュをObject Modeにしてください'); return {'CANCELLED'}
         curve=None; ob=None
         try:
+            yield 2,"境界を検出 / Detecting boundaries"
             if not s.guide_source: s.guide_source=ref
             if s.boundary_curve_scope=='ONE':
                 _,closed,pts=boundary_read_selected(ref,s.guide_boundary_data,require_winding=False)
@@ -561,9 +651,11 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
             else:
                 paths=[[ref.matrix_world@ref.data.vertices[i].co for i in loop] for loop in boundary_loops(ref.data)]
             if not paths: raise ValueError('閉じた境界がありません')
+            yield 25,"カーブを生成 / Creating curves"
             curve=bpy.data.curves.new('MRS Boundary Curves','CURVE')
             curve.dimensions='3D'; curve.bevel_depth=s.boundary_width; curve.bevel_resolution=1
-            for path in paths:
+            for i,path in enumerate(paths):
+                yield 25+65*i/max(1,len(paths)),f"カーブ {i+1}/{len(paths)}"
                 spline=curve.splines.new('POLY'); spline.points.add(len(path)-1)
                 for p,co in zip(spline.points,path): p.co=(*tuple(co),1)
                 spline.use_cyclic_u=True
@@ -577,12 +669,13 @@ class MRS_OT_boundary_curve(bpy.types.Operator):
             boundary_curve_remove(old)
             self.report({'INFO'},f'境界線カーブ: {len(paths)} 本')
             return {'FINISHED'}
-        except Exception as ex:
+        except (Exception,GeneratorExit) as ex:
             if ob and s.boundary_curve_object!=ob:
                 if boundary_curve_owned(ob):
                     boundary_curve_remove(ob); curve=None
                 else: bpy.data.objects.remove(ob,do_unlink=True)
             if curve and not curve.users: bpy.data.curves.remove(curve)
+            if isinstance(ex,GeneratorExit): raise
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
 
 class MRS_OT_boundary_curve_manage(bpy.types.Operator):
@@ -862,37 +955,10 @@ class MRS_OT_hole_limit(bpy.types.Operator):
     bl_description="基準メッシュの全閉境界に対応する作業メッシュ面を探し、そこにつながるマスクだけを残します。Escで中断できます。"
     bl_label='Limit mask using reference hole boundaries'
     bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
-        self._work=self._process(c)
-        self._timer=c.window_manager.event_timer_add(.01,window=c.window)
-        c.window_manager.progress_begin(0,100)
-        c.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-    def _finish(self,c):
-        c.window_manager.event_timer_remove(self._timer)
-        c.window_manager.progress_end()
-        c.workspace.status_text_set(None)
-        if c.area: c.area.tag_redraw()
-    def modal(self,c,event):
-        if event.type=='ESC':
-            self._work.close()
-            self._finish(c)
-            self.report({'INFO'},'処理を中断しました')
-            return {'CANCELLED'}
-        if event.type!='TIMER': return {'RUNNING_MODAL'}
-        try:
-            progress,label=next(self._work)
-            c.window_manager.progress_update(progress)
-            c.workspace.status_text_set(f'{label} | Esc: Cancel')
-            if c.area: c.area.tag_redraw()
-            return {'RUNNING_MODAL'}
-        except StopIteration as done:
-            self._finish(c)
-            return done.value or {'CANCELLED'}
-        except Exception as ex:
-            self._finish(c)
-            self.report({'ERROR'},str(ex))
-            return {'CANCELLED'}
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    _finish=mrs_progress_finish
     def _process(self,c):
         import bmesh
         s=c.scene.mrs; ref=s.projection_source; ob=s.projection_target
@@ -1003,6 +1069,7 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
         return MRS_OT_hole_limit.execute(self,c)
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
+    cancel=mrs_progress_cancel
     def _process(self,c):
         s=c.scene.mrs; ref=s.cleanup_source if self.cleanup else s.projection_source; ob=s.cleanup_target if self.cleanup else s.projection_target
         if not ref or not ob or ref==ob or ref.type!='MESH' or ob.type!='MESH' or c.object!=ob or ref.mode!='OBJECT' or ob.mode not in {'OBJECT','SCULPT'} or ob.data.users>1 or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
@@ -1025,7 +1092,8 @@ class MRS_OT_purge_overlap(bpy.types.Operator):
                 yield 2,'穴の内部を保護中'
                 rings=cleanup_protection_rings(s,ref,ob)
                 protected_hole=np.zeros(len(mesh.vertices),dtype=bool)
-                for ring in rings:
+                for i,ring in enumerate(rings):
+                    yield 2+3*i/max(1,len(rings)),f'穴の保護 {i+1}/{len(rings)}'
                     part,coords=extraction_footprint(ring,ob,float(s.purge_boundary),conservative=True)
                     protected_hole |= part
                     del part,coords
@@ -1121,14 +1189,22 @@ class MRS_OT_native_mask_adjust(bpy.types.Operator):
     cleanup: BoolProperty(default=False)
     guide: BoolProperty(default=False)
     action: EnumProperty(items=[(k,k,'') for k in ('GROW','SHRINK','INVERT')])
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ob=s.guide_target if self.guide else s.cleanup_target if self.cleanup else s.projection_target
         if self.cleanup and not cleanup_is_ready(s):
             self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
         if not ob or c.object!=ob or ob.mode!='SCULPT' or ob.use_dynamic_topology_sculpting:
             self.report({'ERROR'},'作業メッシュをスカルプトモードにしてください'); return {'CANCELLED'}
-        if self.action=='INVERT': return bpy.ops.paint.mask_flood_fill(mode='INVERT')
-        for _ in range(c.scene.mrs.base_mask_steps):
+        if self.action=='INVERT':
+            yield 5,'マスク反転 / Inverting mask'
+            return bpy.ops.paint.mask_flood_fill(mode='INVERT')
+        total=c.scene.mrs.base_mask_steps
+        for i in range(total):
+            yield 5+90*i/max(1,total),f'マスク調整 / Adjust mask {i+1}/{total}'
+            self._mrs_no_cancel=True
             bpy.ops.sculpt.mask_filter(filter_type='GROW' if self.action=='GROW' else 'SHRINK',iterations=1,auto_iteration_count=False)
         return {'FINISHED'}
 
@@ -1180,7 +1256,10 @@ class MRS_OT_review_mask(bpy.types.Operator):
     bl_options={'REGISTER','UNDO'}
     cleanup: BoolProperty(default=False)
     action: EnumProperty(items=[(k,k,'') for k in ('MASKED','UNMASKED','SHOW')])
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ob=s.cleanup_target if self.cleanup else s.projection_target
         if self.cleanup and self.action!='SHOW' and not cleanup_is_ready(s):
             self.report({'ERROR'},'先にゴミ取りマスクを生成してください'); return {'CANCELLED'}
@@ -1188,6 +1267,7 @@ class MRS_OT_review_mask(bpy.types.Operator):
             self.report({'ERROR'},'作業メッシュを選択してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'
         try:
+            yield 2,"表示対象を準備 / Preparing visibility"
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             mesh=ob.data
             hidden=np.zeros(len(mesh.polygons),dtype=bool)
@@ -1204,13 +1284,15 @@ class MRS_OT_review_mask(bpy.types.Operator):
                     selected=(values>=.5 if self.action=='MASKED' else values<.5)|mask_outline_band(mesh,values,s.extract_overlap_steps)
                     allowed=clip_read(mesh,'mrs_distance_allowed',len(values)) if mesh.attributes.get('mrs_distance_allowed') else np.ones(len(values),dtype=bool)
                     selected &= allowed
+                yield 25,"面の表示判定 / Checking faces"
+                keep,corners,starts=extraction_faces_inside(mesh,selected)
+                if len(starts):
+                    keep &= np.logical_and.reduceat(allowed[corners],starts)
+                if self.cleanup and self.action=='UNMASKED': keep=~keep
+                hidden=~keep
                 hv[:]=True
-                for f in mesh.polygons:
-                    ids=list(f.vertices)
-                    keep=any(selected[i] for i in ids) and all(allowed[i] for i in ids)
-                    if self.cleanup and self.action=='UNMASKED': keep=not keep
-                    hidden[f.index]=not keep
-                    if keep: hv[ids]=False
+                if len(starts): hv[corners[np.repeat(keep,np.diff(np.append(starts,len(corners))))]]=False
+            yield 90,"表示を反映 / Applying visibility"
             clip_attribute(mesh,'.hide_vert','POINT',hv)
             clip_attribute(mesh,'.hide_poly','FACE',hidden)
             mesh.update(); ob.update_tag()
@@ -1229,7 +1311,10 @@ class MRS_OT_extract_mask(bpy.types.Operator):
     masked: BoolProperty(default=False)
     cleanup: BoolProperty(default=False)
     simple: BoolProperty(default=False,description='現在のマスクだけを抽出。自動輪郭帯・距離条件なし')
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
@@ -1242,6 +1327,7 @@ class MRS_OT_extract_mask(bpy.types.Operator):
             self.report({'ERROR'},'編集モードを終了してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'; bm=bmesh.new(); newmesh=None; newob=None
         try:
+            yield 2,"マスクを取得 / Reading mask"
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             mask=ob.data.attributes.get('.sculpt_mask')
             if not mask or mask.domain!='POINT' or mask.data_type!='FLOAT': raise ValueError('先に保護マスクを作成してください')
@@ -1255,13 +1341,22 @@ class MRS_OT_extract_mask(bpy.types.Operator):
                     selected &= clip_read(ob.data,'mrs_distance_allowed',len(selected))
             if self.simple and not self.cleanup and ob.data.attributes.get('mrs_clip_allowed'):
                 raise ValueError('先にマスク反転を実行してください')
+            yield 15,"メッシュを読み込み / Reading mesh"
             bm.from_mesh(ob.data); bm.verts.index_update()
+            bm.faces.index_update()
             # Keep every original face touching the expanded selection.
             allowed=clip_read(ob.data,'mrs_distance_allowed',len(selected)) if not self.cleanup and not self.simple and ob.data.attributes.get('mrs_distance_allowed') else np.ones(len(selected),dtype=bool)
-            remove=[f for f in bm.faces if not any(selected[v.index] for v in f.verts) or not all(allowed[v.index] for v in f.verts)]
+            keep,corners,starts=extraction_faces_inside(ob.data,selected)
+            if len(starts): keep &= np.logical_and.reduceat(allowed[corners],starts)
+            remove=[]
+            for i,f in enumerate(bm.faces):
+                if i%20000==0: yield 35+35*i/max(1,len(keep)),"抽出面を選択 / Selecting faces"
+                if not keep[f.index]: remove.append(f)
+            yield 72,"余分な面を除去 / Removing faces"
             if remove: bmesh.ops.delete(bm,geom=remove,context='FACES_ONLY')
             bmesh.ops.delete(bm,geom=[v for v in bm.verts if not v.link_faces],context='VERTS')
             if not bm.faces: raise ValueError('保護されていない面がありません')
+            yield 90,"新規メッシュへ保存 / Writing mesh"
             suffix='_Clean' if self.cleanup else '_Extract'
             newmesh=bpy.data.meshes.new(ob.data.name+suffix)
             for mat in ob.data.materials: newmesh.materials.append(mat)
@@ -1338,14 +1433,23 @@ class MRS_OT_orient_mask(bpy.types.Operator):
         self.area.header_text_set('正しい向きの基準面をクリック（マスク外も可） / Esc: cancel')
         c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
     def modal(self,c,e):
+        if getattr(self,"_mrs_key",None) in _mrs_jobs: return mrs_progress_modal(self,c,e)
         if e.type=='ESC':
             self.area.header_text_set(None); return {'CANCELLED'}
         if e.type!='LEFTMOUSE' or e.value!='PRESS': return {'PASS_THROUGH'}
         xy=(e.mouse_x-self.region.x,e.mouse_y-self.region.y)
         if not (0<=xy[0]<self.region.width and 0<=xy[1]<self.region.height): return {'PASS_THROUGH'}
+        self.xy=xy; self._mrs_already_modal=True
+        return mrs_progress_execute(self,c)
+    def cancel(self,c):
+        if getattr(self,"_mrs_key",None) in _mrs_jobs: mrs_progress_cancel(self,c)
+        self.area.header_text_set(None)
+    def _process(self,c):
         import bmesh
+        xy=self.xy
         ob=self.ob; sculpt=ob.mode=='SCULPT'; bm=bmesh.new()
         try:
+            yield 2,"面を読み込み / Reading faces"
             if c.object!=ob: raise ValueError('対象メッシュが変更されました')
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             mask=ob.data.attributes.get('.sculpt_mask')
@@ -1353,7 +1457,10 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             mask.data.foreach_get('value',values)
             bm.from_mesh(ob.data); bm.verts.index_update(); bm.faces.index_update(); bm.faces.ensure_lookup_table()
             test=all if self.scope=='FULL' else any
-            allowed={f for f in bm.faces if test(values[v.index]>=.5 for v in f.verts)}
+            allowed=set()
+            for i,f in enumerate(bm.faces):
+                if i%20000==0: yield 10+25*i/max(1,len(bm.faces)),"マスク面を選択 / Selecting faces"
+                if test(values[v.index]>=.5 for v in f.verts): allowed.add(f)
             if not allowed: raise ValueError('対象のマスク面がありません。範囲を確認してください')
             direction=vu.region_2d_to_vector_3d(self.region,self.rv,xy)
             origin=vu.region_2d_to_origin_3d(self.region,self.rv,xy)
@@ -1362,6 +1469,7 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             visible=[f for f in bm.faces if not f.hide]
             if not visible: raise ValueError('表示されている面がありません')
             bm.verts.ensure_lookup_table()
+            yield 37,"基準面を検索 / Finding reference face"
             tree=BVHTree.FromPolygons([v.co.copy() for v in bm.verts],[tuple(v.index for v in f.verts) for f in visible])
             hit,_,idx,_=tree.ray_cast(inv@origin,(inv.to_3x3()@direction).normalized())
             if idx is None: raise ValueError('基準にする面をクリックしてください')
@@ -1377,13 +1485,15 @@ class MRS_OT_orient_mask(bpy.types.Operator):
             reference=world_normal(seed)
             if reference is None: raise ValueError('基準面の法線が計算できません。別の面をクリックしてください')
             flips=set(); grazing=0; degenerate=0
-            for f in allowed:
+            for i,f in enumerate(allowed):
+                if i%10000==0: yield 45+45*i/max(1,len(allowed)),"面の向きを判定 / Checking orientation"
                 if f==seed: continue
                 n=world_normal(f)
                 if n is None: degenerate+=1; continue
                 score=n.dot(reference)
                 if score<-1e-6: flips.add(f)
                 elif abs(score)<=1e-6: grazing+=1
+            yield 94,"面の向きを反映 / Applying orientation"
             if flips:
                 bmesh.ops.reverse_faces(bm,faces=list(flips))
                 bm.normal_update()
@@ -1408,7 +1518,10 @@ class MRS_OT_debris(bpy.types.Operator):
     bl_label='Floating debris'
     bl_options={'REGISTER','UNDO'}
     remove: BoolProperty(default=False)
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         if not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'Preferences > System > Global Undo を有効にしてください'); return {'CANCELLED'}
         import bmesh
@@ -1419,14 +1532,17 @@ class MRS_OT_debris(bpy.types.Operator):
             self.report({'ERROR'},'Disable Dyntopo first / ダイナミックトポロジーを解除してください'); return {'CANCELLED'}
         sculpt=ob.mode=='SCULPT'; bm=bmesh.new()
         try:
+            yield 2,"メッシュを読み込み / Reading mesh"
             if sculpt: bpy.ops.object.mode_set(mode='OBJECT')
             bm.from_mesh(ob.data)
             bm.verts.index_update()
             remaining=set(bm.verts); components=[]
+            visited=0; total=len(remaining)
             while remaining:
                 v=remaining.pop(); group=[v]; stack=[v]; faces=set()
                 while stack:
-                    v=stack.pop(); faces.update(v.link_faces)
+                    v=stack.pop(); faces.update(v.link_faces); visited+=1
+                    if visited%10000==0: yield 10+65*visited/max(1,total),"連結成分を探索 / Finding components"
                     for e in v.link_edges:
                         w=e.other_vert(v)
                         if w in remaining: remaining.remove(w); group.append(w); stack.append(w)
@@ -1439,12 +1555,14 @@ class MRS_OT_debris(bpy.types.Operator):
                 return sum((p[i]-p[0]).cross(p[i+1]-p[0]).length*.5 for i in range(1,len(p)-1))
             candidates=[]
             for i,(vs,fs) in enumerate(components):
+                if i%100==0: yield 75+15*i/max(1,len(components)),"ゴミ候補を確認 / Finding debris"
                 if i==main: continue
                 if s.debris_all or (len(fs)<=s.debris_faces and (s.debris_area==0 or sum(area(f) for f in fs)<=s.debris_area)):
                     candidates.extend(vs)
             ids=sorted(v.index for v in candidates)
             import hashlib
             signature=hashlib.sha256(repr((len(bm.verts),len(bm.edges),len(bm.faces),ids,s.debris_faces,s.debris_area,s.debris_all)).encode()).hexdigest()
+            yield 95,"結果を反映 / Applying result"
             if self.remove:
                 if ob.get('mrs_debris_preview')!=signature:
                     self.report({'WARNING'},'Preview candidates first / 先に削除候補を確認してください'); return {'CANCELLED'}
@@ -1809,10 +1927,11 @@ def local_fill_disk(points,spacing):
     world=(np.column_stack((positions,h))@frame.T)*scale+origin
     return list(points)+[Vector(x) for x in world[n:]],oriented
 
-def local_fill_refine(coords,faces,fixed,spacing,smooth,nrim):
+def local_fill_refine_steps(coords,faces,fixed,spacing,smooth,nrim):
     """Refine long interior edges only; never subdivide an existing rim."""
     coords=list(coords); faces=list(faces)
-    for _ in range(6):
+    for step in range(6):
+        yield .65*step/6,"面を細分化 / Refining patch"
         split={}
         for f in faces:
             for a,b in zip(f,f[1:]+f[:1]):
@@ -1841,7 +1960,8 @@ def local_fill_refine(coords,faces,fixed,spacing,smooth,nrim):
         adj=[set() for _ in coords]
         for f in faces:
             for a,b in zip(f,f[1:]+f[:1]): adj[a].add(b); adj[b].add(a)
-        for _ in range(smooth):
+        for step in range(smooth):
+            yield .65+.35*step/max(1,smooth),"平滑化 / Smoothing patch"
             new=list(coords)
             for i in range(nrim,len(coords)):
                 if adj[i]: new[i]=coords[i]*.5+sum((coords[j] for j in adj[i]),Vector((0,0,0)))*(.5/len(adj[i]))
@@ -1881,22 +2001,27 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
     def finish(self):
         if getattr(self,'area',None): self.area.header_text_set(None); self.area.tag_redraw()
 
-    def cancel(self,c): self.finish()
+    def cancel(self,c):
+        if getattr(self,"_mrs_key",None) in _mrs_jobs: mrs_progress_cancel(self,c)
+        self.finish()
 
     def modal(self,c,e):
+        if getattr(self,'_mrs_key',None) in _mrs_jobs: return mrs_progress_modal(self,c,e)
         if c.mode!='EDIT_MESH' or c.object!=self.target:
             self.finish(); return {'CANCELLED'}
         if e.type=='ESC' and e.value=='PRESS': self.finish(); return {'CANCELLED'}
         if e.type in {'RET','NUMPAD_ENTER'} and e.value=='PRESS':
-            self.finish(); return self.execute(c)
+            self.finish(); self._mrs_already_modal=True; return self.execute(c)
         return {'PASS_THROUGH'}
 
-    def execute(self,c):
+    execute=mrs_progress_execute
+    def _process(self,c):
         import bmesh
         s=c.scene.mrs; target=c.object
         if c.mode!='EDIT_MESH' or not target or not c.preferences.edit.use_global_undo:
             self.report({'ERROR'},'編集モード・Global Undoが必要です'); return {'CANCELLED'}
         try:
+            yield 2,"境界を取得 / Reading rims"
             objects=[o for o in c.objects_in_mode_unique_data if o.type=='MESH']
             if not 1<=len(objects)<=2: raise ValueError('編集対象メッシュは1つまたは2つにしてください')
             if target not in objects or target.data.users!=1: raise ValueError('作業メッシュをアクティブにしてください')
@@ -1907,6 +2032,7 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
                 sources.extend((ob,i) for i in ids); points.extend(pts)
             nrim=len(points); spacing=float(s.bridge_spacing)
             first=rims[0]; fixed=local_fill_fixed_edges(len(first[1]),first[2])
+            yield 12,"面を生成 / Generating surface"
             if len(rims)==1:
                 if not first[2]: raise ValueError('単独の穴は閉じた境界を選択してください')
                 coords,faces=local_fill_disk(first[3],spacing); closed=True
@@ -1919,8 +2045,15 @@ class MRS_OT_bridge_seam(bpy.types.Operator):
                 sources=sources[:len(first[1])]+list(reversed(sources[len(first[1]):]))
                 fixed |= local_fill_fixed_edges(nb,closed,len(first[1]))
                 coords,faces=bridge_strip(first[3],list(reversed(second[3])),closed,0,0)
-            coords,faces=local_fill_refine(coords,faces,fixed,spacing,s.bridge_smooth,nrim)
+            steps=local_fill_refine_steps(coords,faces,fixed,spacing,s.bridge_smooth,nrim)
+            while True:
+                try: fraction,stage=next(steps)
+                except StopIteration as done:
+                    coords,faces=done.value; break
+                yield 20+65*fraction,stage
+            yield 90,"面を検証 / Validating patch"
             local_fill_validate(coords,faces,fixed,closed)
+            yield 96,"接合面を反映 / Applying patch"
             self.apply_patch(target,sources,coords,faces)
             self.report({'INFO'},f'作業メッシュに {len(faces)} 三角面を追加')
             return {'FINISHED'}
@@ -2075,9 +2208,20 @@ def extraction_faces_inside(mesh,allowed):
     inside=np.logical_or.reduceat(allowed[corners],starts) if len(starts) else np.zeros(0,dtype=bool)
     return inside,corners,starts
 
-def extraction_full_footprint(ring,ob,margin):
-    # Independent from cleanup protection. Margin is ONLY the lateral width.
-    # Use a fixed-resolution conservative raster and no depth/normal filter.
+def extraction_snapshot(ob):
+    mesh=ob.data
+    coords=np.empty(len(mesh.vertices)*3,dtype=np.float32)
+    mesh.vertices.foreach_get('co',coords)
+    coords=coords.reshape(-1,3)
+    mesh.calc_loop_triangles()
+    tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices',tris)
+    return coords,tris.reshape(-1,3),np.asarray(ob.matrix_world,dtype=np.float64)
+
+
+def extraction_full_footprint_steps(ring,snapshot,margin):
+    # Preserve the 1500-cell raster, signed lateral margin and depth-independent
+    # footprint. Thin triangle crossings still get the exact separating-axis test.
     origin=ring.mean(0)
     _,singular,axes=np.linalg.svd(ring-origin,full_matrices=False)
     if len(axes)<3 or singular[1]<max(1e-12,singular[0]*1e-9):
@@ -2091,6 +2235,7 @@ def extraction_full_footprint(ring,ob,margin):
     grid=np.zeros((h,w),dtype=bool)
     pp=(poly-lo)/step; nxt=np.roll(pp,-1,axis=0)
     for row in range(h):
+        if row%128==0: yield .08*row/max(h,1), "輪郭の塗りつぶし / Rasterizing"
         yy=row+.5
         crossing=(pp[:,1]>yy)!=(nxt[:,1]>yy)
         a,b=pp[crossing],nxt[crossing]
@@ -2098,10 +2243,16 @@ def extraction_full_footprint(ring,ob,margin):
         for left,right in zip(cuts[::2],cuts[1::2]):
             grid[row,max(0,int(np.ceil(left-.5))):min(w,int(np.ceil(right-.5)))]=True
     # Include the rim even when a narrow strip is smaller than one grid cell.
-    for a,b in zip(pp,nxt):
-        n=max(1,int(np.ceil(np.max(np.abs(b-a))*2)))
-        pix=np.floor(a+(b-a)*np.linspace(0.,1.,n+1)[:,None]).astype(np.int32)
+    for start in range(0,len(pp),256):
+        a=pp[start:start+256]; b=nxt[start:start+256]
+        sizes=np.maximum(1,np.ceil(np.max(np.abs(b-a),axis=1)*2).astype(np.int32))
+        # Variable-length linspace sampling in one vectorized batch.
+        lengths=sizes+1; ends=np.cumsum(lengths)
+        owners=np.repeat(np.arange(len(a)),lengths)
+        k=np.arange(ends[-1])-np.repeat(ends-lengths,lengths)
+        pix=np.floor(a[owners]+(b-a)[owners]*(k/sizes[owners])[:,None]).astype(np.int32)
         grid[np.clip(pix[:,1],0,h-1),np.clip(pix[:,0],0,w-1)]=True
+        yield .08+.04*min(start+256,len(pp))/len(pp), "細い輪郭を保護 / Protecting rim"
     radius=int(np.ceil(abs(margin)/step))
     radius=min(max(w,h)+1,radius)
     # Signed margin; one conservative cell at zero/positive margin.
@@ -2114,58 +2265,85 @@ def extraction_full_footprint(ring,ob,margin):
             count=cs[2*radius+1:]-cs[:-(2*radius+1)]
             g=count>0 if margin>=0 else count==2*radius+1
             grid=g if axis==0 else g.T
-    mesh=ob.data; n=len(mesh.vertices)
-    coords=np.empty(n*3,dtype=np.float32); mesh.vertices.foreach_get('co',coords)
-    coords=coords.reshape(-1,3); m=np.asarray(ob.matrix_world,dtype=np.float64)
-    # Keep projected pixel coordinates for triangle intersection. No Z clipping.
+    coords,tris,m=snapshot; n=len(coords)
+    if not grid.any(): return np.zeros(n,dtype=bool)
     uv=np.empty((n,2),dtype=np.float64)
-    for i in range(0,n,250000):
-        uv[i:i+250000]=(((coords[i:i+250000]@m[:3,:3].T+m[:3,3]-origin)@axes[:2].T)-lo)/step
-    del coords
     allowed=np.zeros(n,dtype=bool)
-    for i in range(0,n,250000):
-        q=uv[i:i+250000]; ids=np.flatnonzero(np.all((q>=0)&(q<np.array([w,h])),axis=1))
+    # Fuse projections into a single local-to-pixel transform (no per-hole
+    # world-coordinate buffer and no multithreaded BLAS overhead for 2D dots).
+    linear=(axes[:2]@m[:3,:3])/step
+    offset=((m[:3,3]-origin)@axes[:2].T-lo)/step
+    chunk=100000
+    for i in range(0,n,chunk):
+        q=np.einsum('ij,kj->ik',coords[i:i+chunk],linear,optimize=False)+offset
+        uv[i:i+len(q)]=q
+        ids=np.flatnonzero((q[:,0]>=0)&(q[:,0]<w)&(q[:,1]>=0)&(q[:,1]<h))
         pix=np.floor(q[ids]).astype(np.int32)
         allowed[i+ids]=grid[pix[:,1],pix[:,0]]
-    # A thin region can cross a triangle without containing ANY of its vertices.
-    # Find such faces from projected triangle bounds, then verify overlap with
-    # filled grid cells using the triangle-vs-cell separating axes.
-    mesh.calc_loop_triangles()
-    tris=np.empty(len(mesh.loop_triangles)*3,dtype=np.int32)
-    mesh.loop_triangles.foreach_get('vertices',tris); tris=tris.reshape(-1,3)
-    integral=np.zeros((h+1,w+1),dtype=np.int64)
-    integral[1:,1:]=np.cumsum(np.cumsum(grid,axis=0,dtype=np.int64),axis=1,dtype=np.int64)
+        yield .12+.38*min(i+chunk,n)/max(n,1), "頂点を投影 / Projecting vertices"
+    # Cheap half-plane rejection before gathering each triangle's six doubles.
+    code=((uv[:,0]<0).astype(np.uint8)|((uv[:,0]>=w).astype(np.uint8)<<1)|
+          ((uv[:,1]<0).astype(np.uint8)<<2)|((uv[:,1]>=h).astype(np.uint8)<<3))
+    integral=np.zeros((h+1,w+1),dtype=np.int32)
+    integral[1:,1:]=np.cumsum(np.cumsum(grid,axis=0,dtype=np.int32),axis=1,dtype=np.int32)
     rescue=np.zeros(n,dtype=bool)
-    for k in range(0,len(tris),100000):
-        t=tris[k:k+100000]; t=t[~np.any(allowed[t],axis=1)]
+    for k in range(0,len(tris),50000):
+        progress=.5+.49*k/max(1,len(tris))
+        yield progress, "細い面の交差判定 / Checking thin faces"
+        t=tris[k:k+50000]
+        t=t[(np.bitwise_and.reduce(code[t],axis=1)==0)&~np.any(allowed[t],axis=1)]
         if not len(t): continue
         q=uv[t]; low=q.min(axis=1); high=q.max(axis=1)
-        inside=(high[:,0]>=0)&(high[:,1]>=0)&(low[:,0]<w)&(low[:,1]<h)
-        t=t[inside]; q=q[inside]; low=low[inside]; high=high[inside]
-        if not len(t): continue
         x0=np.floor(np.clip(low[:,0],0,w-1)).astype(np.int32)
         y0=np.floor(np.clip(low[:,1],0,h-1)).astype(np.int32)
         x1=np.floor(np.clip(high[:,0],0,w-1)).astype(np.int32)
         y1=np.floor(np.clip(high[:,1],0,h-1)).astype(np.int32)
         hit=integral[y1+1,x1+1]-integral[y0,x1+1]-integral[y1+1,x0]+integral[y0,x0]
-        for j in np.flatnonzero(hit>0):
-            tri=q[j]
-            axes2=np.roll(tri,-1,axis=0)-tri
-            axes2=np.column_stack((-axes2[:,1],axes2[:,0]))
-            pr=tri@axes2.T; lower=pr.min(0); upper=pr.max(0)
-            half=.5*np.abs(axes2).sum(1)
-            found=False
+        widths=x1-x0+1; heights=y1-y0+1; area=widths*heights
+        # A nonempty rectangle is only a candidate: exact SAT below avoids
+        # false positives when a clipped bounding box touches a corner.
+        pending=np.flatnonzero(hit>0)
+        small=pending[area[pending]<=64]
+        for j0 in range(0,len(small),1024):
+            j=small[j0:j0+1024]
+            count=int(area[j].max()); z=np.arange(count)[None,:]
+            cx=x0[j,None]+z%widths[j,None]; cy=y0[j,None]+z//widths[j,None]
+            valid=(z<area[j,None])&grid[np.minimum(cy,h-1),cx]
+            centers=np.stack((cx+.5,cy+.5),axis=-1)
+            tri=q[j]; edge=np.roll(tri,-1,axis=1)-tri
+            ax=np.stack((-edge[:,:,1],edge[:,:,0]),axis=-1)
+            pr=np.einsum('bvi,bai->bva',tri,ax); lower=pr.min(1); upper=pr.max(1)
+            half=.5*np.abs(ax).sum(2)
+            pp=np.einsum('bci,bai->bca',centers,ax)
+            found=np.any(valid&np.all((pp+half[:,None,:]>=lower[:,None,:]-1e-9)&
+                                     (pp-half[:,None,:]<=upper[:,None,:]+1e-9),axis=2),axis=1)
+            rescue[t[j[found]].ravel()]=True
+            yield progress, "細い面の交差判定 / Checking thin faces"
+        large=pending[area[pending]>64]
+        for count,j in enumerate(large):
+            if count%32==0: yield progress, "大きい面の交差判定 / Checking large faces"
+            tri=q[j]; edge=np.roll(tri,-1,axis=0)-tri
+            ax=np.column_stack((-edge[:,1],edge[:,0]))
+            pr=tri@ax.T; lower=pr.min(0); upper=pr.max(0); half=.5*np.abs(ax).sum(1)
             for yy in range(y0[j],y1[j]+1,32):
                 end=min(yy+32,y1[j]+1)
                 ry,rx=np.nonzero(grid[yy:end,x0[j]:x1[j]+1])
                 if not len(rx): continue
                 centers=np.column_stack((rx+x0[j]+.5,ry+yy+.5))
-                p=centers@axes2.T
+                p=centers@ax.T
                 if np.any(np.all((p+half>=lower-1e-9)&(p-half<=upper+1e-9),axis=1)):
-                    found=True; break
-            if found: rescue[t[j]]=True
+                    rescue[t[j]]=True; break
     allowed |= rescue
     return allowed
+
+
+def extraction_full_footprint(ring,ob,margin):
+    # Synchronous compatibility entry point (tests and scripts).
+    steps=extraction_full_footprint_steps(ring,extraction_snapshot(ob),margin)
+    try:
+        while True: next(steps)
+    except StopIteration as end:
+        return end.value
 
 def extraction_invert_region(c,ob,allowed):
     # Exactly the result of inverting an empty mask inside the region.
@@ -2323,7 +2501,10 @@ class MRS_OT_extraction_region(bpy.types.Operator):
     bl_label='Specify region and fill / 領域指定して塗りつぶし'
     bl_description='閉じた穴を全て自動検出して一括塗り。領域範囲は横方向の余白のみ、強度100%。細い領域を横切る面も拾います。既存マスクは置き換えます'
     bl_options={'UNDO'}
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ob=s.projection_target
         ref=extraction_setup_reference(s)
         if not ref:
@@ -2336,18 +2517,34 @@ class MRS_OT_extraction_region(bpy.types.Operator):
             self.report({'ERROR'},'Global Undoを有効にしてください'); return {'CANCELLED'}
         if any(m.show_viewport for m in ob.modifiers) or ob.data.shape_keys or (ob.mode=='SCULPT' and ob.use_dynamic_topology_sculpting):
             self.report({'ERROR'},'未適用モディファイア・シェイプキー・Dyntopoのない作業メッシュを使用してください'); return {'CANCELLED'}
+        was_sculpt=ob.mode=='SCULPT'; applied=False
         try:
+            yield 1,"穴の境界を検出 / Detecting holes"
             raw,rings,skipped=extraction_auto_rims(ref)
             s.projection_source=ref
-            if bpy.ops.mrs.extraction_activate()!={'FINISHED'}: return {'CANCELLED'}
+            yield 3,"作業メッシュを準備 / Preparing mesh"
+            # Do not build Sculpt PBVH just to immediately leave Sculpt mode.
+            if c.object and c.object.mode!='OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            ob.hide_set(False)
+            if not ob.visible_get(): raise ValueError('作業メッシュのコレクションを表示してください')
+            for item in c.selected_objects: item.select_set(False)
+            ob.select_set(True); c.view_layer.objects.active=ob
             if ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
-            bpy.ops.object.mode_set(mode='OBJECT')
             # Compute the region once. No preview batch or separate build button.
             allowed=np.zeros(len(ob.data.vertices),dtype=bool)
-            for ring in rings:
-                allowed |= extraction_full_footprint(ring,ob,float(s.extraction_margin))
+            yield 5,"頂点・三角面を一括取得 / Reading mesh once"
+            snapshot=extraction_snapshot(ob); margin=float(s.extraction_margin)
+            for i,ring in enumerate(rings):
+                steps=extraction_full_footprint_steps(ring,snapshot,margin)
+                while True:
+                    try: fraction,stage=next(steps)
+                    except StopIteration as done:
+                        allowed |= done.value; break
+                    yield 7+88*(i+fraction)/len(rings), f'{i+1}/{len(rings)} 穴 | {stage}'
+            del snapshot
+            yield 96,"マスクを反映 / Applying mask"
             if not allowed.any(): raise ValueError('指定領域に作業メッシュの頂点がありません')
-            count=extraction_invert_region(c,ob,allowed)
+            count=extraction_invert_region(c,ob,allowed); applied=True
             extraction_clear_region(s,ob)
             s.extraction_batch_ref=ref; s.extraction_batch_data=raw
             s.extraction_filled_target=ob
@@ -2360,7 +2557,7 @@ class MRS_OT_extraction_region(bpy.types.Operator):
         except Exception as ex:
             self.report({'ERROR'},str(ex)); return {'CANCELLED'}
         finally:
-            if c.object==ob and ob.mode=='OBJECT':
+            if (was_sculpt or applied) and c.object==ob and ob.mode=='OBJECT':
                 bpy.ops.object.mode_set(mode='SCULPT')
             if c.area: c.area.tag_redraw()
 
@@ -2734,14 +2931,19 @@ class MRS_OT_guide_build(bpy.types.Operator):
     bl_description="登録した穴の周囲の実測点から二次曲面を近似し、境界を固定した別ガイドを生成します。実測面は変更しません。大穴では推定誤差に注意。"
     bl_label='Generate estimated guide / 推定面を生成'
     bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
         s=c.scene.mrs; ref=s.guide_source; mesh=None; ob=None
         if c.mode!='OBJECT':
             self.report({'ERROR'},'オブジェクトモードに戻ってください'); return {'CANCELLED'}
         if not ref or guide_owned(ref) or not s.guide_boundary_data:
             self.report({'ERROR'},'先に基準メッシュの穴を登録してください'); return {'CANCELLED'}
         try:
+            yield 2,"推定面を計算 / Fitting guide"
             coords,faces,axis,quad=guide_fit(ref,s.guide_boundary_data,s.guide_rings,s.guide_resolution)
+            yield 85,'ガイドを保存 / Writing guide'
             mesh=bpy.data.meshes.new('MRS Surface Guide')
             mesh.from_pydata(coords,[],faces); mesh.update()
             if mesh.validate(verbose=False): raise ValueError('不正な推定面を検出しました')
@@ -2801,6 +3003,7 @@ class MRS_OT_guide_mask(bpy.types.Operator):
     execute=MRS_OT_hole_limit.execute
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
+    cancel=mrs_progress_cancel
     def _process(self,c):
         s=c.scene.mrs; ob=s.guide_target; guide=s.guide_object
         if not guide_owned(guide) or s.guide_dirty:
@@ -3042,6 +3245,7 @@ class MRS_OT_provenance_generate(bpy.types.Operator):
     execute=MRS_OT_hole_limit.execute
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
+    cancel=mrs_progress_cancel
     def _process(self,c):
         import math
         s=c.scene.mrs; out=None; mesh=None
@@ -3120,7 +3324,11 @@ class MRS_OT_provenance_recolor(bpy.types.Operator):
     bl_label='Update colors / 色だけ更新'
     bl_description='計算済みの由来IDを使って色だけ更新します。距離の再計算や頂点移動はしません'
     bl_options={'REGISTER','UNDO'}
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
+        yield 1,"色を準備 / Preparing colors"
         s=c.scene.mrs; ob=s.provenance_output
         if not ob or not ob.get('mrs_provenance_output') or ob.mode!='OBJECT':
             self.report({'ERROR'},'色分け結果をObject Modeで指定してください'); return {'CANCELLED'}
@@ -3131,6 +3339,7 @@ class MRS_OT_provenance_recolor(bpy.types.Operator):
         labels=np.empty(len(mesh.polygons),dtype=np.int32); attr.data.foreach_get('value',labels)
         if np.any((labels<0)|(labels>4)):
             self.report({'ERROR'},'由来IDが不正です'); return {'CANCELLED'}
+        yield 70,"色を更新 / Updating colors"
         for mat,k in zip(mesh.materials,PROVENANCE_COLORS):
             rgba=(*getattr(s,k),1.)
             mat.diffuse_color=rgba
@@ -3221,6 +3430,7 @@ class MRS_OT_compare_calculate(bpy.types.Operator):
     execute=MRS_OT_hole_limit.execute
     modal=MRS_OT_hole_limit.modal
     _finish=MRS_OT_hole_limit._finish
+    cancel=mrs_progress_cancel
     def _process(self,c):
         import math
         s=c.scene.mrs; orig,ob,base,changed=compare_objects(s)
@@ -3287,7 +3497,11 @@ class MRS_OT_compare_display(bpy.types.Operator):
     bl_description='比較結果の表示・非表示・色のみ更新。形状と材質は変更しません。形状を修正したら差分を再計算してください'
     bl_options={'REGISTER','UNDO'}
     action: EnumProperty(items=[('SHOW','Show','計算済み比較色を表示'),('HIDE','Hide','比較色を非表示'),('RECOLOR','Recolor','判定を変えずに色を更新')])
-    def execute(self,c):
+    execute=mrs_progress_execute
+    modal=mrs_progress_modal
+    cancel=mrs_progress_cancel
+    def _process(self,c):
+        yield 1,"色を準備 / Preparing colors"
         s=c.scene.mrs; orig,target,_,_=compare_objects(s)
         ob=s.compare_display if self.action=='HIDE' else target
         sculpt=False
@@ -3297,6 +3511,7 @@ class MRS_OT_compare_display(bpy.types.Operator):
                 if c.object!=ob or ob.use_dynamic_topology_sculpting: raise ValueError('DyntopoをOFFにしてください')
                 sculpt=True; bpy.ops.object.mode_set(mode='OBJECT')
             if ob.mode!='OBJECT': raise ValueError('Object ModeまたはSculpt Modeで実行してください')
+            yield 70,"色を更新 / Updating colors"
             if self.action=='HIDE': compare_hide(c,s)
             else:
                 if not orig or ob.get('mrs_comparison_reference')!=orig.name or ob.get('mrs_comparison_pair')!=s.compare_pair: raise ValueError('現在のペアで差分を計算してください')
@@ -3700,9 +3915,18 @@ def draw_clone_tools(box,c):
     box.label(text=tr('Local relief only; does not create faces','凹凸のみ転写・面追加なし'),icon='INFO')
 
 class MRS_PT_panel(bpy.types.Panel):
-    bl_label='Mesh Reference Sculpt v0.34.5'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
+    bl_label='Mesh Reference Sculpt v0.34.6'; bl_idname='MRS_PT_panel'; bl_space_type='VIEW_3D'; bl_region_type='UI'; bl_category='Reference Sculpt'
     def draw(self,c):
         l=self.layout; s=c.scene.mrs
+        job=_mrs_jobs.get(c.window.as_pointer()) if c.window else None
+        if job:
+            box=l.box()
+            box.label(text=job['label'])
+            box.label(text=job['stage'])
+            box.progress(factor=job['progress']/100.,type='BAR',text=f'{job["progress"]:.0f}%')
+            box.label(text=mrs_progress_text(job,s.language=='JA'))
+            if not job.get('no_cancel'): box.label(text='Esc：中断' if s.language=='JA' else 'Esc: Cancel')
+            return
         l.prop(s,'language',expand=True)
         l.prop(s,'show_numeric_help',text='数値の説明を表示' if s.language=='JA' else 'Show numeric help')
         ja=s.language=='JA'
